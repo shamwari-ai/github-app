@@ -196,6 +196,10 @@ binding = "AI"
 # Worker observability. Mirrors what is configured on the deployed worker, so
 # a `wrangler deploy` reproduces it rather than overwriting it — the same trap
 # as [vars], which deploy replaces wholesale.
+[observability]
+# Addresses can carry sign-in codes, so records keep none of their query.
+redact_query_string = true
+
 [observability.logs]
 enabled = true
 head_sampling_rate = 1
@@ -208,3 +212,6 @@ persist = true
 enabled = true
 head_sampling_rate = 1
 persist = true
+
+[observability.issues]
+enabled = true
