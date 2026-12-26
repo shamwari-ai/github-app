@@ -25,13 +25,24 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 /// Workers AI models known to do function calling and structured output.
-pub const REVIEW_MODELS: [(&str, &str); 3] = [
+/// `@cf/zai-org/glm-5.3-flash` is retired on Workers AI and is not listed.
+pub const REVIEW_MODELS: [(&str, &str); 2] = [
     ("glm-5.3", "@cf/zai-org/glm-5.3"),
-    ("glm-5.3-flash", "@cf/zai-org/glm-5.3-flash"),
     ("kimi-k2.7-code", "@cf/moonshotai/kimi-k2.7-code"),
 ];
 
 pub const DEFAULT_MODEL: &str = "@cf/zai-org/glm-5.3";
+
+/// GLM-5.3 defaults reasoning to `max`, which bills a long think as output.
+/// `high` keeps a review able to find defects without that default burn.
+/// Compatibility aliases (`none`, `minimal`, `medium`, `xhigh`) all map back
+/// to `max`, so the value has to be one of `low`, `high` or `max`.
+pub const GLM53_REASONING_EFFORT: &str = "high";
+
+/// Workers AI defaults `max_tokens` to 256, which truncates a JSON review
+/// once reasoning tokens are counted. 8,192 leaves room for the think and
+/// the findings; measured reviews on this repository are about 4K out.
+pub const GLM53_MAX_TOKENS: u32 = 8_192;
 
 /// How much annotated diff to send. Not a context limit (every candidate model
 /// holds at least 262K tokens): a quality and cost limit. A 400KB diff is a
@@ -535,6 +546,35 @@ pub fn response_format(model: &str) -> Value {
     }
 }
 
+/// True for the GLM-5.3 Workers AI id, including a trailing slash variant.
+pub fn is_glm53(model: &str) -> bool {
+    model == DEFAULT_MODEL || model.ends_with("/glm-5.3")
+}
+
+/// The Workers AI / gateway input for one review call.
+///
+/// GLM-5.3 requests always carry `reasoning_effort` and `max_tokens`: the
+/// model defaults to `max` reasoning, and an unset completion budget truncates
+/// the JSON. Other models keep their own defaults.
+pub fn review_request(model: &str, repo: &str, sent: &str) -> Value {
+    let mut input = json!({
+        "messages": [
+            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "user", "content": format!(
+                "Repository: {repo}\n\nAnnotated diff. Lines this change ADDS start with \"+\" and carry their new-file line number before the \"|\"; only those are valid finding targets.\n\n{sent}"
+            ) },
+        ],
+        "response_format": response_format(model),
+    });
+    if is_glm53(model) {
+        if let Some(obj) = input.as_object_mut() {
+            obj.insert("reasoning_effort".into(), json!(GLM53_REASONING_EFFORT));
+            obj.insert("max_tokens".into(), json!(GLM53_MAX_TOKENS));
+        }
+    }
+    input
+}
+
 /// The model's answer, from either response shape.
 pub fn model_output(out: &Value) -> Value {
     if let Some(r) = out.get("response") {
@@ -603,15 +643,7 @@ async fn review_diff<P: Platform>(
         });
     }
 
-    let input = json!({
-        "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
-            { "role": "user", "content": format!(
-                "Repository: {repo}\n\nAnnotated diff. Lines this change ADDS start with \"+\" and carry their new-file line number before the \"|\"; only those are valid finding targets.\n\n{sent}"
-            ) },
-        ],
-        "response_format": response_format(&model),
-    });
+    let input = review_request(&model, repo, &sent);
     // The gateway is the THIRD argument, not a field of the input object:
     // putting it in the input silently does nothing and the call still
     // succeeds, so the mistake shows up as a gateway with no traffic rather

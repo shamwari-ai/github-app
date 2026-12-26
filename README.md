@@ -408,7 +408,6 @@ are compared — without shipping code.
 | Model                           | Context | $/Mtok in / out | Per review¹ |
 | ------------------------------- | ------: | --------------: | ----------: |
 | `@cf/zai-org/glm-5.3`           |   1.31M |     1.40 / 4.40 |     ~$0.027 |
-| `@cf/zai-org/glm-5.3-flash`     |   1.31M |     0.15 / 0.50 |     ~$0.003 |
 | `@cf/moonshotai/kimi-k2.7-code` |    262K |     0.95 / 4.00 |     ~$0.023 |
 
 ¹ Measured against this repository: the median pull request diff is 4,757
@@ -417,8 +416,11 @@ including GLM's reasoning tokens, which bill as output.
 
 **At this repository's volume that is a few dollars a year either way**, so
 choose on whether the review is worth reading, not on price. GLM 5.3 requires
-a Workers Paid plan. The honest way to decide is to run candidates over pull
-requests whose defects are already known and see which one finds them.
+a Workers Paid plan. Review calls set `reasoning_effort` to `high` (the model
+defaults to `max`) and `max_tokens` to 8192 so a review is neither an unbounded
+think nor a truncated JSON answer. The honest way to decide is to run
+candidates over pull requests whose defects are already known and see which
+one finds them.
 
 ### What it will not tell you
 

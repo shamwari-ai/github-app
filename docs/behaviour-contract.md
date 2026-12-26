@@ -185,7 +185,8 @@ severity, cap at 10, render **one commit comment** carrying
 `<!-- nyuchi-review -->`. A commit that already carries the marker is skipped
 **before** the model is called, unless forced. `REVIEW_ENABLED=false` makes
 every review fail closed. Model: `REVIEW_MODEL` (default `@cf/zai-org/glm-5.3`,
-or a `dynamic/<route>` on the gateway).
+or a `dynamic/<route>` on the gateway). A GLM-5.3 call sets
+`reasoning_effort` to `high` and `max_tokens` to 8192.
 
 Rust: `src/webhook.rs`, `src/review.rs`. Tests: `src/tests/webhook.rs`,
 `review.rs`.

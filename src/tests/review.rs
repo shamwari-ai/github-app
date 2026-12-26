@@ -428,6 +428,33 @@ fn asking_to_post_without_a_head_sha_fails_before_the_model_is_paid() {
 }
 
 #[test]
+fn retired_glm_flash_is_not_a_review_model_and_the_default_stays_glm() {
+    let ids: Vec<&str> = REVIEW_MODELS.iter().map(|(_, id)| *id).collect();
+    assert_eq!(
+        ids,
+        ["@cf/zai-org/glm-5.3", "@cf/moonshotai/kimi-k2.7-code"]
+    );
+    assert!(!ids.iter().any(|id| id.contains("flash")));
+    assert_eq!(DEFAULT_MODEL, "@cf/zai-org/glm-5.3");
+}
+
+#[test]
+fn glm53_review_requests_pin_reasoning_effort_and_max_tokens() {
+    let glm = review_request("@cf/zai-org/glm-5.3", "nyuchi/web-services", "+   12|x");
+    assert_eq!(glm["reasoning_effort"], GLM53_REASONING_EFFORT);
+    assert_eq!(glm["max_tokens"], GLM53_MAX_TOKENS);
+    assert_eq!(glm["response_format"]["json_schema"]["type"], "object");
+
+    let kimi = review_request(
+        "@cf/moonshotai/kimi-k2.7-code",
+        "nyuchi/web-services",
+        "+   12|x",
+    );
+    assert!(kimi.get("reasoning_effort").is_none());
+    assert!(kimi.get("max_tokens").is_none());
+}
+
+#[test]
 fn a_dynamic_route_gets_the_openai_response_format_and_answer_shape() {
     let dynamic = response_format("dynamic/review");
     let keys: Vec<&String> = dynamic["json_schema"].as_object().unwrap().keys().collect();
@@ -537,6 +564,8 @@ fn a_dry_run_reviews_without_posting_and_passes_the_gateway_as_the_third_argumen
     );
     let (model, input, options) = seen.borrow().clone().unwrap();
     assert_eq!(model, "@cf/zai-org/glm-5.3");
+    assert_eq!(input["reasoning_effort"], GLM53_REASONING_EFFORT);
+    assert_eq!(input["max_tokens"], GLM53_MAX_TOKENS);
     assert!(
         input.get("gateway").is_none(),
         "the gateway is NOT part of the input"

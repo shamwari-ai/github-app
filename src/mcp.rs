@@ -295,7 +295,7 @@ fn tools() -> Vec<ToolDef> {
             fields: vec![
                 repo(),
                 number(),
-                s_opt("model").desc("Workers AI model id, e.g. \"@cf/zai-org/glm-5.3\", \"@cf/zai-org/glm-5.3-flash\" or \"@cf/moonshotai/kimi-k2.7-code\". Defaults to REVIEW_MODEL. Pass it explicitly to compare models on the same pull request."),
+                s_opt("model").desc("Workers AI model id, e.g. \"@cf/zai-org/glm-5.3\" or \"@cf/moonshotai/kimi-k2.7-code\". Defaults to REVIEW_MODEL. Pass it explicitly to compare models on the same pull request."),
                 f("post", Kind::Bool).opt().desc("Post the review to GitHub. Default false — read the findings first."),
                 s_opt("head_sha").desc("The commit to comment on. Required only when post is true — the review is posted as a comment on that commit, never as a pull request review."),
                 f("max_findings", Kind::Int { min: 1, max: None }).opt().desc("Cap on reported findings. Default 10."),
