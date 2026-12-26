@@ -102,14 +102,14 @@ WORKOS_REQUIRED_PERMISSIONS = "github:access"
 # pull request — without shipping new code.
 #
 #   @cf/zai-org/glm-5.3         1.31M ctx, $1.40/$4.40 per Mtok, reasoning
-#   @cf/zai-org/glm-5.3-flash   1.31M ctx, $0.15/$0.50  — ~9x cheaper
 #   @cf/moonshotai/kimi-k2.7-code  262K ctx, $0.95/$4.00, code-specialised
 #
 # Measured against this repository the median pull request diff is 4,757
-# tokens and the largest 8,988, so a review costs roughly $0.027 on glm-5.3
-# and $0.003 on the flash variant. At this repository's volume the difference
-# is a few dollars a year: choose on whether the review is worth reading, not
-# on price. GLM 5.3 requires a Workers Paid plan.
+# tokens and the largest 8,988, so a review costs roughly $0.027 on glm-5.3.
+# At this repository's volume that is a few dollars a year: choose on whether
+# the review is worth reading, not on price. GLM 5.3 requires a Workers Paid
+# plan. Review calls pin reasoning_effort=high and max_tokens=8192 so the
+# model does not default to max reasoning or truncate the JSON.
 #
 # It may also name a dynamic route on the gateway, e.g. "dynamic/review" on
 # fundi, so the model choice lives in gateway configuration. The code
