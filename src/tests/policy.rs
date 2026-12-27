@@ -33,6 +33,22 @@ fn a_malformed_slug_is_rejected_before_any_call_is_made() {
 }
 
 #[test]
+fn repository_segments_cannot_be_interpreted_as_other_api_paths() {
+    for slug in [
+        "owner/repo/other",
+        "owner/../repo",
+        "owner/..",
+        "owner/repo?x=1",
+        "owner/repo#x",
+        "owner/repo%2fother",
+        "owner/repo\\other",
+        "owner/repo name",
+    ] {
+        assert!(resolve_repo(slug).is_err(), "{slug}");
+    }
+}
+
+#[test]
 fn approve_is_refused_in_any_casing() {
     // An agent that can approve satisfies a branch protection review
     // requirement on its own, letting code reach a protected branch with no
@@ -431,4 +447,233 @@ fn an_argument_error_names_the_field_so_the_caller_can_fix_the_call() {
     let res = tool_error("shamwari_get_pull_request", &e);
     assert!(res.is_error);
     assert!(res.text.contains("\"number\"") && res.text.contains("expected a number"));
+}
+
+fn coding_config() -> Config {
+    Config {
+        github_app_id: Some("123".into()),
+        github_app_private_key: Some(pem("PRIVATE KEY", &pkcs8_der(test_key()))),
+        ..Default::default()
+    }
+}
+
+const CODING_SHA: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+const CODING_TREE: &str = "abcdef12abcdef12abcdef12abcdef12abcdef12";
+
+fn coding_mock(user: Value, repo: Value, install: Value, head: Value) -> Mock {
+    coding_mock_with_commit(
+        user,
+        repo,
+        install,
+        head,
+        json!({"sha": CODING_SHA, "tree": {"sha": CODING_TREE}}),
+    )
+}
+
+fn coding_mock_with_commit(
+    user: Value,
+    repo: Value,
+    install: Value,
+    head: Value,
+    commit: Value,
+) -> Mock {
+    Mock::default().route(move |r| {
+        let path = r.url.strip_prefix("https://api.github.com")?;
+        assert_eq!(r.method, "GET");
+        let token = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .unwrap()
+            .1
+            .as_str();
+        let body = match path {
+            "/user" => {
+                assert_eq!(token, "Bearer linked-test-token");
+                &user
+            }
+            "/repos/test/project" => {
+                assert_eq!(token, "Bearer linked-test-token");
+                &repo
+            }
+            "/repos/test/project/installation" => {
+                assert!(token.starts_with("Bearer eyJ"));
+                &install
+            }
+            "/repos/test/project/git/ref/heads/feature/base" => {
+                assert_eq!(token, "Bearer linked-test-token");
+                &head
+            }
+            path if path == format!("/repos/test/project/git/commits/{CODING_SHA}") => {
+                assert_eq!(token, "Bearer linked-test-token");
+                &commit
+            }
+            _ => return None,
+        };
+        Some(HttpResponse {
+            status: 200,
+            body: body.to_string(),
+        })
+    })
+}
+
+fn repo_fixture(pull: bool, push: bool) -> Value {
+    json!({"id": 33, "full_name": "test/project", "permissions": {"pull": pull, "push": push}})
+}
+
+fn installation_fixture(contents: &str) -> Value {
+    json!({"id": 99, "suspended_at": null, "permissions": {"contents": contents}})
+}
+
+fn head_fixture() -> Value {
+    json!({"ref": "refs/heads/feature/base", "object": {"type": "commit", "sha": CODING_SHA}})
+}
+
+fn admit(p: &Mock) -> crate::github::GhResult<crate::github::CodingRepository> {
+    run(crate::github::verify_coding_repository(
+        p,
+        &coding_config(),
+        7,
+        "linked-test-token",
+        33,
+        "test/project",
+        "refs/heads/feature/base",
+    ))
+}
+
+#[test]
+fn coding_admission_verifies_link_repository_installation_and_exact_commit() {
+    let p = coding_mock(
+        json!({"id": 7}),
+        repo_fixture(true, false),
+        installation_fixture("read"),
+        head_fixture(),
+    );
+    let result = admit(&p).unwrap();
+    assert_eq!(result.repository_id, 33);
+    assert_eq!(result.github_user_id, 7);
+    assert_eq!(result.installation_id, 99);
+    assert_eq!(result.base_sha, CODING_SHA);
+    assert_eq!(result.tree_sha, CODING_TREE);
+    assert!(!result.user_can_push);
+    assert_eq!(p.requests.borrow().len(), 5);
+    assert_eq!(p.count("/access_tokens"), 0);
+}
+
+#[test]
+fn coding_admission_refuses_mismatched_link_before_repository_lookup() {
+    let p = coding_mock(
+        json!({"id": 8}),
+        repo_fixture(true, true),
+        installation_fixture("write"),
+        head_fixture(),
+    );
+    assert!(admit(&p).is_err());
+    assert_eq!(p.requests.borrow().len(), 1);
+}
+
+#[test]
+fn coding_admission_refuses_missing_user_read_permission_before_app_lookup() {
+    let p = coding_mock(
+        json!({"id": 7}),
+        repo_fixture(false, true),
+        installation_fixture("write"),
+        head_fixture(),
+    );
+    assert!(admit(&p).is_err());
+    assert_eq!(p.requests.borrow().len(), 2);
+}
+
+#[test]
+fn coding_admission_requires_repository_identity_not_just_slug() {
+    let mut repo = repo_fixture(true, true);
+    repo["id"] = json!(34);
+    let p = coding_mock(
+        json!({"id": 7}),
+        repo,
+        installation_fixture("write"),
+        head_fixture(),
+    );
+    assert!(admit(&p).is_err());
+    assert_eq!(p.requests.borrow().len(), 2);
+}
+
+#[test]
+fn coding_admission_refuses_suspended_or_underprivileged_installation() {
+    let mut suspended = installation_fixture("read");
+    suspended["suspended_at"] = json!("2026-12-27T00:00:00Z");
+    let mut unknown = installation_fixture("read");
+    unknown.as_object_mut().unwrap().remove("suspended_at");
+    for fixture in [suspended, installation_fixture("none"), unknown] {
+        let p = coding_mock(
+            json!({"id": 7}),
+            repo_fixture(true, true),
+            fixture,
+            head_fixture(),
+        );
+        assert!(admit(&p).is_err());
+        assert_eq!(p.requests.borrow().len(), 3);
+    }
+}
+
+#[test]
+fn coding_admission_refuses_malformed_refs_without_network() {
+    for branch in [
+        "main",
+        "refs/tags/main",
+        "refs/heads/../main",
+        "refs/heads/foo%2fbar",
+        "refs/heads/main?x",
+        "refs/heads/foo//bar",
+    ] {
+        let p = Mock::default();
+        assert!(
+            run(crate::github::verify_coding_repository(
+                &p,
+                &coding_config(),
+                7,
+                "token",
+                33,
+                "test/project",
+                branch
+            ))
+            .is_err(),
+            "{branch}"
+        );
+        assert!(p.requests.borrow().is_empty());
+    }
+}
+
+#[test]
+fn coding_admission_requires_branch_not_an_unrelated_valid_sha() {
+    let mut head = head_fixture();
+    head["ref"] = json!("refs/heads/other");
+    let p = coding_mock(
+        json!({"id": 7}),
+        repo_fixture(true, true),
+        installation_fixture("read"),
+        head,
+    );
+    assert!(admit(&p).is_err());
+}
+
+#[test]
+fn coding_admission_rejects_unrelated_commit_or_invalid_tree() {
+    for commit in [
+        json!({"sha": CODING_TREE, "tree": {"sha": CODING_TREE}}),
+        json!({"sha": CODING_SHA, "tree": {"sha": "invalid"}}),
+        json!({"sha": CODING_SHA}),
+    ] {
+        let p = coding_mock_with_commit(
+            json!({"id": 7}),
+            repo_fixture(true, true),
+            installation_fixture("read"),
+            head_fixture(),
+            commit,
+        );
+        assert!(admit(&p).is_err());
+        assert_eq!(p.requests.borrow().len(), 5);
+        assert_eq!(p.count("/access_tokens"), 0);
+    }
 }
