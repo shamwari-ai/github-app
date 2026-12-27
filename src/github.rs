@@ -49,7 +49,15 @@ pub fn resolve_repo(repo: &str) -> Result<(String, String), GitHubError> {
     let slug = repo.trim();
     let mut it = slug.split('/');
     let (owner, name) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-    if owner.is_empty() || name.is_empty() {
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if !segment(owner) || !segment(name) || it.next().is_some() {
         return Err(GitHubError::new(
             format!("malformed repo \"{slug}\", expected owner/repo"),
             400,
@@ -427,6 +435,175 @@ async fn repo_text<P: Platform>(
         );
     }
     Ok(res.body)
+}
+
+/// A read-only, immutable coding-session admission snapshot. This is not a
+/// credential or a publishing grant. It must be revalidated before each
+/// checkout or write operation, and only the authenticated server-side
+/// account-link adapter may construct the input to the check below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodingRepository {
+    pub github_user_id: u64,
+    pub repository_id: u64,
+    pub installation_id: u64,
+    pub full_name: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    /// Exact root tree of the admitted commit; never resolve the moving branch again.
+    pub tree_sha: String,
+    /// Current user's GitHub push permission, NOT the App's write permission.
+    pub user_can_push: bool,
+}
+
+fn coding_ref(branch: &str) -> Option<&str> {
+    let name = branch.strip_prefix("refs/heads/")?;
+    if name.is_empty()
+        || name.len() > 255
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.split('/').any(|part| {
+            part.is_empty()
+                || part.starts_with('.')
+                || part.ends_with(".lock")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn denied(message: &'static str) -> Failure {
+    GitHubError::new(message, 403).into()
+}
+
+/// Perform a GET using the authenticated user's linked GitHub credential.
+/// Do not surface upstream bodies/errors, which might contain private data.
+async fn coding_get<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    credential: &str,
+    path: &str,
+) -> GhResult<Value> {
+    let result = github_json(
+        p,
+        "GET",
+        format!("{}{path}", api(cfg)),
+        vec![("Authorization".into(), format!("Bearer {credential}"))],
+        None,
+        "coding repository admission",
+    )
+    .await;
+    match result {
+        Ok(body) => Ok(body),
+        Err(Failure::GitHub(e)) if matches!(e.status, 401 | 403 | 404) => Err(denied(
+            "GitHub did not grant access to the coding repository",
+        )),
+        Err(_) => Err(GitHubError::new("GitHub coding admission unavailable", 502).into()),
+    }
+}
+
+/// Confirm the current linked GitHub user, exact repository and base branch
+/// against GitHub, then independently check that the App is installed with
+/// read access. Pass the user access token from the server-owned link vault;
+/// neither a model argument nor a WorkOS organization role is a substitute.
+/// No installation token is minted and no write is performed by this check.
+pub async fn verify_coding_repository<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    linked_user_id: u64,
+    linked_user_token: &str,
+    repository_id: u64,
+    repository: &str,
+    base_ref: &str,
+) -> GhResult<CodingRepository> {
+    let (owner, name) = resolve_repo(repository)?;
+    let branch = coding_ref(base_ref)
+        .ok_or_else(|| GitHubError::new("expected an explicit refs/heads/ branch", 400))?;
+    if linked_user_id == 0 || repository_id == 0 || linked_user_token.is_empty() {
+        return Err(denied(
+            "a verified GitHub account and repository are required",
+        ));
+    }
+
+    let user = coding_get(p, cfg, linked_user_token, "/user").await?;
+    if user["id"].as_u64() != Some(linked_user_id) {
+        return Err(denied("the GitHub account link no longer matches"));
+    }
+
+    let repo = coding_get(p, cfg, linked_user_token, &format!("/repos/{owner}/{name}")).await?;
+    let canonical = format!("{owner}/{name}");
+    if repo["id"].as_u64() != Some(repository_id)
+        || !repo["full_name"]
+            .as_str()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(&canonical))
+        || repo["permissions"]["pull"].as_bool() != Some(true)
+    {
+        return Err(denied(
+            "the linked GitHub user cannot read the selected repository",
+        ));
+    }
+
+    let jwt = app_jwt(p, cfg)?;
+    let installation =
+        coding_get(p, cfg, &jwt, &format!("/repos/{owner}/{name}/installation")).await?;
+    let installation_id = installation["id"]
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| denied("the App is not installed on the selected repository"))?;
+    if installation.get("suspended_at") != Some(&Value::Null)
+        || !matches!(
+            installation["permissions"]["contents"].as_str(),
+            Some("read" | "write")
+        )
+    {
+        return Err(denied("the App lacks active repository contents access"));
+    }
+
+    let head = coding_get(
+        p,
+        cfg,
+        linked_user_token,
+        &format!("/repos/{owner}/{name}/git/ref/heads/{branch}"),
+    )
+    .await?;
+    let sha = head["object"]["sha"]
+        .as_str()
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| GitHubError::new("GitHub did not return a valid commit SHA", 502))?;
+    if head["ref"].as_str() != Some(base_ref) || head["object"]["type"].as_str() != Some("commit") {
+        return Err(GitHubError::new("GitHub did not return the requested branch", 502).into());
+    }
+
+    // Resolve the immutable commit through the same linked user's credential.
+    // A ref response alone is insufficient evidence that its object is readable.
+    let commit = coding_get(
+        p,
+        cfg,
+        linked_user_token,
+        &format!("/repos/{owner}/{name}/git/commits/{sha}"),
+    )
+    .await?;
+    let tree_sha = commit["tree"]["sha"]
+        .as_str()
+        .filter(|tree| tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| GitHubError::new("GitHub did not return a valid root tree SHA", 502))?;
+    if commit["sha"].as_str() != Some(sha) {
+        return Err(GitHubError::new("GitHub did not return the admitted commit", 502).into());
+    }
+
+    Ok(CodingRepository {
+        github_user_id: linked_user_id,
+        repository_id,
+        installation_id,
+        full_name: canonical,
+        base_ref: base_ref.to_owned(),
+        base_sha: sha.to_owned(),
+        tree_sha: tree_sha.to_owned(),
+        user_can_push: repo["permissions"]["push"].as_bool() == Some(true),
+    })
 }
 
 // ---------------------------------------------------------------------------
