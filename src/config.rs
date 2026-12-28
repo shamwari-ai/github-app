@@ -42,3 +42,24 @@ pub struct Config {
 pub fn non_empty(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| !s.is_empty())
 }
+
+impl Config {
+    /// WorkOS publishes an AuthKit domain's keys and issuer at fixed places on
+    /// that domain, so naming the domain is enough: `<domain>/oauth2/jwks` and
+    /// `<domain>`. An explicit value still wins, and with no domain configured
+    /// both stay unset, which refuses every token.
+    ///
+    /// Only these two. Who may come in (audience, organisation, role or
+    /// permission) is checked from its own settings, exactly as before.
+    pub fn with_sign_in_from_domain(mut self) -> Self {
+        if let Some(domain) = crate::auth::authorization_server(&self) {
+            if non_empty(&self.workos_jwks_url).is_none() {
+                self.workos_jwks_url = Some(format!("{domain}/oauth2/jwks"));
+            }
+            if non_empty(&self.workos_issuer).is_none() {
+                self.workos_issuer = Some(domain);
+            }
+        }
+        self
+    }
+}
