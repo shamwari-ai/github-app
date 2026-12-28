@@ -36,6 +36,8 @@ const MAX_FILE_BYTES: u64 = 200_000;
 const MAX_PASSAGES: usize = 5;
 const PASSAGE_LINES: usize = 50;
 const PASSAGE_CHARS: usize = 1_800;
+/// A longer question adds work and not meaning.
+const MAX_WORDS: usize = 24;
 const TOP_LEVEL_NAMES: usize = 60;
 
 #[derive(Deserialize)]
@@ -58,6 +60,8 @@ pub struct Entry {
     pub path: String,
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
+    pub mode: String,
     #[serde(default)]
     pub size: u64,
 }
@@ -158,6 +162,7 @@ async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
         cfg,
         &token,
         &format!("{base}/git/trees/{sha}?recursive=1"),
+        false,
     )
     .await?;
     let tree: Tree = serde_json::from_str(&tree)
@@ -169,7 +174,7 @@ async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
         let url = format!("{base}/contents/{}?ref={sha}", encode(path));
         let token = &token;
         async move {
-            github::public_text(p, cfg, token, &url)
+            github::public_text(p, cfg, token, &url, true)
                 .await
                 .ok()
                 .map(|t| (path, t))
@@ -180,7 +185,7 @@ async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
     let mut found: Vec<Passage> = files
         .iter()
         .flatten()
-        .filter(|(_, text)| !text.contains('\0'))
+        .filter(|(_, text)| !text.contains('\0') && !text.contains("PRIVATE KEY-----"))
         .flat_map(|(path, text)| passages(path, text, &want))
         .collect();
     // Stable, so equal scores keep the order the files were chosen in.
@@ -289,10 +294,16 @@ fn split_words(text: &str) -> Vec<String> {
 }
 
 pub fn words(question: &str) -> HashSet<String> {
-    split_words(question)
-        .into_iter()
-        .filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str()))
-        .collect()
+    let mut out = HashSet::new();
+    for w in split_words(question) {
+        if out.len() == MAX_WORDS {
+            break;
+        }
+        if w.chars().count() > 2 && !STOP.contains(&w.as_str()) {
+            out.insert(w);
+        }
+    }
+    out
 }
 
 /// "limits" should find `limit.rs`, and "deploy" `deployment.md`.
@@ -307,7 +318,9 @@ fn hits(want: &HashSet<String>, word: &str) -> bool {
 /// Text worth reading: not generated, vendored, too big, or likely to hold a
 /// secret somebody published by mistake.
 pub fn readable(e: &Entry) -> bool {
-    if e.kind != "blob" || e.size == 0 || e.size > MAX_FILE_BYTES {
+    // A symbolic link has its own small size, and GitHub answers with what it
+    // points at: any size, any name.
+    if e.kind != "blob" || !e.mode.starts_with("100") || e.size == 0 || e.size > MAX_FILE_BYTES {
         return false;
     }
     let path = e.path.to_lowercase();
@@ -331,8 +344,14 @@ pub fn readable(e: &Entry) -> bool {
     }
     if file.starts_with(".env")
         || file.contains(".min.")
-        || file.contains("credential")
-        || file.contains("secret")
+        || path.contains("credential")
+        || path.contains("secret")
+        || path.contains("private_key")
+        || path.contains("private-key")
+        || matches!(
+            file,
+            "token.json" | "service-account.json" | "service_account.json"
+        )
         || matches!(
             file,
             "" | "." | ".." | "package-lock.json" | "pnpm-lock.yaml" | "composer.lock"

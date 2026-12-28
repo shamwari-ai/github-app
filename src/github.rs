@@ -461,16 +461,17 @@ pub async fn public_get<P: Platform>(
     .await
 }
 
-/// The same as text: a file as it is, or JSON for the caller to read into a type of its own.
+/// The same as text: a file as it is (`raw`), or JSON for the caller to read into a type of its own.
 pub async fn public_text<P: Platform>(
     p: &P,
     cfg: &Config,
     token: &str,
     path: &str,
+    raw: bool,
 ) -> GhResult<String> {
     let mut headers = default_headers();
     set_header(&mut headers, "Authorization", &format!("Bearer {token}"));
-    if path.contains("/contents/") {
+    if raw {
         set_header(&mut headers, "Accept", "application/vnd.github.raw+json");
     }
     let res = net(

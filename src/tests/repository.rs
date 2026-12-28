@@ -42,11 +42,12 @@ fn github(repo: Value) -> Mock {
         }
         if path.starts_with("/repos/acme/shop/git/trees/") {
             return ok(json!({ "tree": [
-                { "path": "README.md", "type": "blob", "size": 40 },
+                { "path": "README.md", "type": "blob", "mode": "100644", "size": 40 },
                 { "path": "src", "type": "tree" },
-                { "path": "src/rateLimit.ts", "type": "blob", "size": 90 },
-                { "path": "src/other.ts", "type": "blob", "size": 90 },
-                { "path": ".env.production", "type": "blob", "size": 90 },
+                { "path": "src/rateLimit.ts", "type": "blob", "mode": "100644", "size": 90 },
+                { "path": "src/other.ts", "type": "blob", "mode": "100644", "size": 90 },
+                { "path": "limit.md", "type": "blob", "mode": "120000", "size": 9 },
+                { "path": ".env.production", "type": "blob", "mode": "100644", "size": 90 },
             ]}));
         }
         if path.starts_with("/repos/acme/shop/contents/README.md") {
@@ -226,6 +227,7 @@ fn blob(path: &str) -> Entry {
     Entry {
         path: path.into(),
         kind: "blob".into(),
+        mode: "100644".into(),
         size: 10,
     }
 }
@@ -233,6 +235,8 @@ fn blob(path: &str) -> Entry {
 #[test]
 fn generated_vendored_and_secret_looking_files_are_not_opened() {
     for p in [
+        "secrets/prod.yaml",
+        "keys/service-account.json",
         ".env",
         ".env.local",
         "config/.env.production",
@@ -273,4 +277,24 @@ fn files_named_in_the_question_come_first_and_the_readme_is_always_read() {
         got,
         ["docs/usage-limits.md", "src/usage/limits.ts", "README.md"]
     );
+}
+
+#[test]
+fn a_link_to_another_file_is_never_followed() {
+    let p = github(public());
+    ask(
+        &p,
+        json!({ "repository": "acme/shop", "question": "order limit" }),
+    );
+    assert_eq!(p.count("/contents/limit.md"), 0);
+    assert_eq!(p.count("/contents/src/rateLimit.ts"), 1);
+    let mut e = blob("notes.md");
+    e.mode = "120000".into();
+    assert!(!readable(&e));
+}
+
+#[test]
+fn a_very_long_question_is_matched_on_its_first_words() {
+    let long: String = (0..2_000).map(|i| format!("word{i} ")).collect();
+    assert_eq!(words(&long).len(), 24);
 }

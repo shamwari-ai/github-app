@@ -45,11 +45,9 @@ host>/.well-known/oauth-protected-resource"`.
   `error_description` that names the gate (never the token or its claims). The
   log records the gate and what the token carried.
 - **Checks, in order**: three dot-separated parts; `alg == RS256`; JWKS fetched
-  from `WORKOS_JWKS_URL`, or `<WORKOS_AUTHORIZATION_SERVER>/oauth2/jwks` when it
-  is unset (10-minute per-isolate cache; neither set refuses); key
+  from `WORKOS_JWKS_URL` (10-minute per-isolate cache; unset URL refuses); key
   chosen by `kid`, else the first key; RS256 signature; `exp` / `nbf`;
-  `WORKOS_ISSUER`, or `WORKOS_AUTHORIZATION_SERVER` when it is unset, equal to
-  `iss` (neither set **refuses**); audience:
+  `WORKOS_ISSUER` required and equal to `iss` (unset **refuses**); audience:
   `aud` must contain one of `WORKOS_AUDIENCE` (comma list) or the resource URL
   this request was served under (no accepted audience at all **refuses**);
   `org_id == WORKOS_ORG_ID` when set; then the platform gate.
@@ -169,8 +167,8 @@ and with a question also `sha` and up to six `passages`
   renumbered repository (`repository_id` differs) gets the same `404`.
 - **The token** is an installation token that asks for `metadata: read` alone.
   It raises the rate limit; it does not carry the permission private contents need.
-- **Not opened:** generated and vendored files, binaries, files over 200 kB, and
-  files whose names suggest a secret.
+- **Not opened:** symbolic links, generated and vendored files, binaries, files
+  over 200 kB, and files whose path suggests a secret.
 - Our own failures are `503`, never `404`.
 - The text was written by strangers. The caller must give it to a model as data.
 

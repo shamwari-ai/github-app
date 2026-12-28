@@ -163,10 +163,8 @@ REVIEW_ENABLED = "true"
 #                           answers 503 (an unauthenticated review endpoint is
 #                           one anyone can bill to this account).
 #   WORKOS_AUTHORIZATION_SERVER  the AuthKit domain (https origin)
-#
-# Optional, only to override what follows from the domain above:
-#   WORKOS_JWKS_URL         default <AuthKit domain>/oauth2/jwks
-#   WORKOS_ISSUER           default <AuthKit domain>
+#   WORKOS_JWKS_URL         <AuthKit domain>/oauth2/jwks
+#   WORKOS_ISSUER           <AuthKit domain>
 #   WORKOS_AUDIENCE         https://github.shamwari.ai/mcp,client_01KVTX0V2K1VM3PSC0DJ9VZWTV
 #
 # WORKOS_AUDIENCE takes a comma-separated list because `aud` depends on how
@@ -175,7 +173,7 @@ REVIEW_ENABLED = "true"
 # app (client_01KVTX0V2K1VM3PSC0DJ9VZWTV) gets that CLIENT ID. Listing both
 # accepts either and still rejects tokens minted for anything else.
 #
-# The defaults are not guesses: they are the `jwks_uri` and `issuer` that
+# Those three are not guesses: they are the `jwks_uri` and `issuer` that
 # <AuthKit domain>/.well-known/oauth-authorization-server serves,
 # and the resource URI below. Do NOT use the older SSO form
 # https://api.workos.com/sso/jwks/<client_id> — AuthKit access tokens here are
@@ -186,7 +184,7 @@ REVIEW_ENABLED = "true"
 # AuthKit OAuth resource in the WorkOS environment
 # (environment_01KQBBSMDHMT9Y5GVD8S1A3C0W, the Production environment holding
 # the Nyuchi Africa org). Until then WorkOS will not mint a token scoped to
-# this resource. /mcp stays locked while neither the domain nor an issuer is set.
+# this resource. /mcp stays locked while WORKOS_ISSUER is unset.
 
 # ---- Review agent -----------------------------------------------------------
 # Workers AI. No API key: inference runs on the same platform as the worker

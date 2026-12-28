@@ -159,7 +159,6 @@ fn config_from(env: &Env) -> Config {
         ai_gateway_id: b("AI_GATEWAY_ID"),
         review_enabled: b("REVIEW_ENABLED"),
     }
-    .with_sign_in_from_domain()
 }
 
 #[event(fetch)]

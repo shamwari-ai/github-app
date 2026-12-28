@@ -329,30 +329,3 @@ fn the_jwks_is_cached_between_verifications() {
     }
     assert_eq!(p.count(JWKS_URL), 1);
 }
-
-#[test]
-fn naming_the_sign_in_domain_is_enough_to_check_a_token() {
-    let c = Config {
-        workos_jwks_url: None,
-        workos_issuer: None,
-        workos_authorization_server: Some(ISSUER.into()),
-        ..auth_config()
-    }
-    .with_sign_in_from_domain();
-    assert_eq!(c.workos_jwks_url.as_deref(), Some(JWKS_URL));
-    assert_eq!(c.workos_issuer.as_deref(), Some(ISSUER));
-
-    let set = Config {
-        workos_jwks_url: Some("https://keys.example/jwks".into()),
-        workos_authorization_server: Some(ISSUER.into()),
-        ..Default::default()
-    }
-    .with_sign_in_from_domain();
-    assert_eq!(
-        set.workos_jwks_url.as_deref(),
-        Some("https://keys.example/jwks")
-    );
-
-    let none = Config::default().with_sign_in_from_domain();
-    assert!(none.workos_jwks_url.is_none() && none.workos_issuer.is_none());
-}
