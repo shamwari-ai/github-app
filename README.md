@@ -47,15 +47,15 @@ leaving the ritual. Every finding a review needs to carry fits in a comment.
 **It does not merge, and could not.** Merging needs `contents: write`; the
 token asks for `contents: read`.
 
-**It does not touch workflows.** The App holds `workflows: read/write`; the
-token does not request it. So this worker cannot modify a `.github/workflows/`
-file or cut a release, even though the credential it authenticates with can.
+**It does not touch workflows.** The App has no workflow write permission and
+its contents permission is read-only. Releases use the separate enterprise
+Bundu release App (`bundu-release`) through the shared Nyuchi release
+workflow. The Shamwari App cannot modify workflow files or publish releases.
 
 ## How the permissions actually work
 
-This worker authenticates as a GitHub App that holds far more than it needs.
-That was a deliberate decision, and the blast radius is managed with two
-independent bounds rather than by trusting the App's scope:
+The Worker authenticates as Shamwari for GitHub with the permissions
+declared in `app-manifest.json`. Two independent bounds apply to each call:
 
 **Outer bound — what each installation grants.** The App is public and anyone
 may install it; GitHub's own repository selection, chosen by whoever installs
@@ -66,16 +66,15 @@ worker-side repository list.
 installation token minted per-repository via
 `POST /app/installations/{id}/access_tokens` with an explicit `repositories`
 and `permissions` narrowing. A token may request a **subset** of what the App
-holds and never a superset, which is what turns a release-capable App into a
-review-capable agent.
+holds and never a superset.
 
-```
-App holds:     contents:write  pull_requests:write  workflows:write
-Token asks:    contents:read   pull_requests:write  issues:write  metadata:read
-                    ^ read            ^ same              ^ new        ^
-               cannot push      can review        needs App change
-               cannot merge                       (see below)
-```
+| Manifest permission | Worker token |
+| ------------------- | ------------ |
+| `metadata`          | read         |
+| `contents`          | read         |
+| `checks`            | read         |
+| `pull_requests`     | write        |
+| `issues`            | write        |
 
 > **A missing permission breaks everything, not just the tool that needs it.**
 > The token mint requests the whole set in one call, so if the installation
