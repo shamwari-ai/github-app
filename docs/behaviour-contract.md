@@ -45,9 +45,11 @@ host>/.well-known/oauth-protected-resource"`.
   `error_description` that names the gate (never the token or its claims). The
   log records the gate and what the token carried.
 - **Checks, in order**: three dot-separated parts; `alg == RS256`; JWKS fetched
-  from `WORKOS_JWKS_URL` (10-minute per-isolate cache; unset URL refuses); key
+  from `WORKOS_JWKS_URL`, or `<WORKOS_AUTHORIZATION_SERVER>/oauth2/jwks` when it
+  is unset (10-minute per-isolate cache; neither set refuses); key
   chosen by `kid`, else the first key; RS256 signature; `exp` / `nbf`;
-  `WORKOS_ISSUER` required and equal to `iss` (unset **refuses**); audience:
+  `WORKOS_ISSUER`, or `WORKOS_AUTHORIZATION_SERVER` when it is unset, equal to
+  `iss` (neither set **refuses**); audience:
   `aud` must contain one of `WORKOS_AUDIENCE` (comma list) or the resource URL
   this request was served under (no accepted audience at all **refuses**);
   `org_id == WORKOS_ORG_ID` when set; then the platform gate.
@@ -150,6 +152,29 @@ limit. A failed call is a `tools/call` result with `isError: true`, never a
 transport error.
 
 Rust: `src/mcp.rs`. Tests: `src/tests/transport.rs`, `policy.rs`.
+
+## Public repositories, for Shamwari projects
+
+`POST https://repositories.internal/v1/public`, reachable only over a service
+binding from another Worker: no route serves that host, and the same path on a
+public host is `404`. Checked before every other route; no CORS headers.
+
+Body `{"repository": "owner/name", "repository_id"?: number, "question"?: string}`.
+The answer is `{"repository": {id, full_name, description, default_branch, url}}`,
+and with a question also `sha` and up to six `passages`
+(`path`, `start`, `end`, `text`, `url`), all read at that one commit.
+
+- **Public only.** Nothing in the repository is read until GitHub has answered
+  both `private: false` and `visibility: "public"`. A private, missing or
+  renumbered repository (`repository_id` differs) gets the same `404`.
+- **The token** is an installation token that asks for `metadata: read` alone.
+  It raises the rate limit; it does not carry the permission private contents need.
+- **Not opened:** generated and vendored files, binaries, files over 200 kB, and
+  files whose names suggest a secret.
+- Our own failures are `503`, never `404`.
+- The text was written by strangers. The caller must give it to a model as data.
+
+Rust: `src/repository.rs`, `src/github.rs`. Tests: `src/tests/repository.rs`.
 
 ## Webhook and the review agent
 

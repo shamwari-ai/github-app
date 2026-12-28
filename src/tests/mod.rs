@@ -18,6 +18,7 @@ mod auth;
 mod der;
 mod origin;
 mod policy;
+mod repository;
 mod resource;
 mod review;
 mod setup;

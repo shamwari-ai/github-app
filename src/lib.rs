@@ -15,6 +15,7 @@ pub mod log;
 pub mod mcp;
 pub mod origin;
 pub mod platform;
+pub mod repository;
 pub mod review;
 pub mod router;
 pub mod setup;
