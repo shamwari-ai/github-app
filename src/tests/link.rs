@@ -107,7 +107,7 @@ fn github() -> GitHub {
             );
         }
         let path = r.url.strip_prefix("https://api.github.com")?;
-        if path == "/applications/Iv1.link/grant" {
+        if path == "/applications/Iv1.link/grant" || path == "/applications/Iv1.link/token" {
             return res(204, Value::Null);
         }
         let bearer = r.headers.iter().find(|(k, _)| k == "Authorization")?.1.clone();
@@ -138,9 +138,9 @@ fn github() -> GitHub {
             "/repos/acme/shop/commits/main" => res(200, json!({ "sha": SHA })),
             _ if path.starts_with("/repos/acme/shop/git/trees/") => res(
                 200,
-                json!({ "tree": [{ "path": "README.md", "type": "blob", "mode": "100644", "size": 9 }]}),
+                json!({ "tree": [{ "path": "README.md", "type": "blob", "sha": SHA, "mode": "100644", "size": 9 }]}),
             ),
-            _ if path.starts_with("/repos/acme/shop/contents/README.md") => Some(HttpResponse {
+            _ if path == format!("/repos/acme/shop/git/blobs/{SHA}") => Some(HttpResponse {
                 status: 200,
                 body: "Our prices.".into(),
             }),
@@ -395,6 +395,47 @@ fn a_fault_of_ours_does_not_sign_anyone_out() {
     let (status, v) = call(&g, &m, "read", json!({ "repository": "acme/shop" }));
     assert_eq!((status, v["error"].as_str()), (503, Some("unavailable")));
     assert_eq!(*m.kept.borrow(), before);
+}
+
+/// The tokens this App told GitHub to stop honouring, one at a time.
+fn dropped(g: &GitHub) -> Vec<String> {
+    let requests = g.p.requests.borrow();
+    let ends = |r: &&HttpRequest| r.method == "DELETE" && r.url.ends_with("/token");
+    requests
+        .iter()
+        .filter(ends)
+        .map(|r| {
+            let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+            body["access_token"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_token_that_is_not_kept_is_ended_at_github() {
+    // Linking again replaces the first one.
+    let (g, m) = linked();
+    let state = start(&g, &m)["state"].clone();
+    let again = json!({ "code": "good-code", "state": state });
+    assert_eq!(call(&g, &m, "finish", again).0, 200);
+    assert_eq!(dropped(&g), ["access-1"]);
+    assert_eq!(call(&g, &m, "status", json!({})).1["linked"], true);
+    // GitHub gave a token and then would not say whose it is.
+    let g = GitHub {
+        p: Mock::default().route(|r| {
+            if r.url.ends_with("/access_token") {
+                return res(200, json!({ "access_token": "lost", "expires_in": 60, "refresh_token": "r", "refresh_token_expires_in": 600 }));
+            }
+            res(if r.method == "DELETE" { 204 } else { 502 }, Value::Null)
+        }),
+        ..g
+    };
+    let m = Mem::default();
+    let state = start(&g, &m)["state"].clone();
+    let body = json!({ "code": "good-code", "state": state });
+    assert_eq!(call(&g, &m, "finish", body).0, 503);
+    assert_eq!(dropped(&g), ["lost"]);
+    assert_eq!(call(&g, &m, "status", json!({})).1["linked"], false);
 }
 
 #[test]

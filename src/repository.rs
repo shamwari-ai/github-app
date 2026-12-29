@@ -71,6 +71,8 @@ pub struct Entry {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
+    pub sha: String,
+    #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub size: u64,
@@ -173,7 +175,7 @@ pub async fn read<P: Platform>(
         };
     let sha = commit["sha"]
         .as_str()
-        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|s| is_sha(s))
         .ok_or_else(|| GitHubError::new("GitHub did not return a commit", 502))?;
     // Everything below is read at this one commit, so a link always shows what was quoted.
     let tree = github::read_text(
@@ -190,9 +192,13 @@ pub async fn read<P: Platform>(
     let want = words(&clip(question, MAX_QUESTION));
     let chosen = choose(&tree.tree, &want);
     let files = join_all(chosen.iter().map(|path| {
-        let url = format!("{base}/contents/{}?ref={sha}", encode(path));
+        // By its number, not its path: addresses are kept in traces, and a path can say a lot.
+        let blob = tree.tree.iter().find(|e| e.path == *path).map(|e| &e.sha);
+        let url = blob
+            .filter(|s| is_sha(s))
+            .map(|s| format!("{base}/git/blobs/{s}"));
         async move {
-            github::read_text(p, cfg, token, &url, true)
+            github::read_text(p, cfg, token, &url?, true)
                 .await
                 .ok()
                 .map(|t| (path, t))
@@ -226,6 +232,10 @@ pub async fn read<P: Platform>(
         })
     }));
     Ok(json!({ "repository": about, "sha": sha, "passages": out }))
+}
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// At most `max` characters, never cutting one in half.

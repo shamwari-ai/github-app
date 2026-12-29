@@ -7,17 +7,23 @@ use crate::platform::{HttpRequest, HttpResponse, Platform};
 use crate::router::{self, Req, Resp};
 use crate::tracing::SpanHandle;
 use crate::webhook::run_job;
+use futures_util::future::{select, Either};
 use futures_util::lock::Mutex;
 use js_sys::futures::JsFuture;
 use js_sys::{Function, Reflect, JSON};
 use serde_json::{Map, Value};
 use std::future::Future;
+use std::pin::pin;
+use std::time::Duration;
 use wasm_bindgen::{JsCast, JsValue};
 use worker::observability::enter_span_async;
 use worker::{
-    durable_object, event, Context, DurableObject, Env, Fetch, Headers, Method, RequestInit,
-    Response, Result, State,
+    durable_object, event, AbortController, Context, Delay, DurableObject, Env, Fetch, Headers,
+    Method, RequestInit, Response, Result, State,
 };
+
+/// No answer is worth waiting longer for, and a person's link is locked while GitHub is asked to renew it.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The Workers runtime behind [`Platform`].
 #[derive(Clone)]
@@ -56,13 +62,25 @@ impl Platform for WorkerPlatform {
             init.with_body(Some(JsValue::from_str(body)));
         }
         let request = worker::Request::new_with_init(&req.url, &init).map_err(|e| e.to_string())?;
-        let mut response = Fetch::Request(request)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = response.status_code();
-        let body = response.text().await.map_err(|e| e.to_string())?;
-        Ok(HttpResponse { status, body })
+        let controller = AbortController::default();
+        let signal = controller.signal();
+        let answer = async {
+            let mut response = Fetch::Request(request)
+                .send_with_signal(&signal)
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = response.status_code();
+            let body = response.text().await.map_err(|e| e.to_string())?;
+            Ok(HttpResponse { status, body })
+        };
+        let done = match select(pin!(answer), pin!(Delay::from(FETCH_TIMEOUT))).await {
+            Either::Left((answer, _)) => answer,
+            Either::Right(_) => {
+                controller.abort();
+                Err("timed out".into())
+            }
+        };
+        done
     }
 
     async fn ai_run(
@@ -191,6 +209,10 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
     // person's link lives in an object of its own, named after them.
     let parsed = url::Url::parse(&url).ok();
     if let Some(u) = parsed.filter(|u| u.host_str() == Some(link::INTERNAL_HOST)) {
+        // As if there were no such address, for a binding that was not given this.
+        if !ctx.props::<link::Caller>().is_ok_and(|c| c.github_link) {
+            return respond(link::refuse(404, "not_found"));
+        }
         return to_link(&env, &method, u.path(), &body).await;
     }
 

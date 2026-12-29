@@ -3,7 +3,8 @@
 //!
 //! Who can call it: only another Worker, over a service binding, as for
 //! [`crate::repository`]. The gateway has checked who the person is and says so
-//! in `person`; nothing here takes that from a browser.
+//! in `person`; nothing here takes that from a browser. The binding itself must
+//! also carry [`Caller`] in its `props`, which no request from outside can set.
 //!
 //! How access is decided: every read uses the person's own token, so GitHub
 //! itself decides, each time, what they may open. The token also reaches only
@@ -89,6 +90,14 @@ struct Body {
     repository: Option<String>,
     repository_id: Option<u64>,
     question: Option<String>,
+}
+
+/// What a binding must say in its `props` to reach this. Cloudflare sets them from
+/// the calling Worker's own configuration: a request cannot.
+#[derive(Deserialize)]
+pub struct Caller {
+    #[serde(default)]
+    pub github_link: bool,
 }
 
 /// Why nothing could be done.
@@ -191,6 +200,7 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
 
     async fn start(&self) -> Result<Value, No> {
         let app = self.app()?;
+        let _held = self.lock.lock().await;
         let started = Started {
             state: random()?,
             verifier: random()?,
@@ -241,28 +251,38 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
             return Err(No::Expired);
         }
         let mut token = self
-            .exchange(&[
-                ("client_id", app.id),
-                ("client_secret", app.secret),
-                ("code", code),
-                ("redirect_uri", app.redirect),
-                ("code_verifier", &started.verifier),
-            ])
+            .exchange(
+                &app,
+                &[
+                    ("client_id", app.id),
+                    ("client_secret", app.secret),
+                    ("code", code),
+                    ("redirect_uri", app.redirect),
+                    ("code_verifier", &started.verifier),
+                ],
+            )
             .await?
             .ok_or(No::Expired)?;
-        let me = github::read_json(self.p, self.cfg, &token.access, "/user")
-            .await
-            .map_err(|_| No::Fault("reading who signed in".into()))?;
-        token.login = me["login"]
-            .as_str()
-            .ok_or_else(|| No::Fault("GitHub did not say who signed in".into()))?
-            .to_owned();
-        self.save(&app, person, &token).await?;
+        let me = github::read_json(self.p, self.cfg, &token.access, "/user").await;
+        let Some(login) = me.ok().and_then(|v| v["login"].as_str().map(str::to_owned)) else {
+            self.revoke(&app, "token", &token.access).await;
+            return Err(No::Fault("GitHub did not say who signed in".into()));
+        };
+        token.login = login;
+        let before = self.stored(&app, person).await.ok();
+        if let Err(e) = self.save(&app, person, &token).await {
+            self.revoke(&app, "token", &token.access).await;
+            return Err(e);
+        }
+        // The one it replaces would otherwise stay good at GitHub with nobody holding it.
+        if let Some(old) = before {
+            self.revoke(&app, "token", &old.access).await;
+        }
         Ok(json!({ "linked": true, "login": token.login }))
     }
 
     /// One call to GitHub's token endpoint. `None`: GitHub will not honour what was sent.
-    async fn exchange(&self, form: &[(&str, &str)]) -> Result<Option<Token>, No> {
+    async fn exchange(&self, app: &App<'_>, form: &[(&str, &str)]) -> Result<Option<Token>, No> {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form)
             .finish();
@@ -314,10 +334,15 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
                 }))
             }
             // A token that never ends is not one to keep for somebody.
-            _ => Err(No::Fault(format!(
-                "the token endpoint answered {} without a token that expires",
-                res.status
-            ))),
+            (access, ..) => {
+                if let Some(access) = access {
+                    self.revoke(app, "token", access).await;
+                }
+                Err(No::Fault(format!(
+                    "the token endpoint answered {} without a token that expires",
+                    res.status
+                )))
+            }
         }
     }
 
@@ -352,12 +377,15 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
             return Ok(token);
         }
         let fresh = self
-            .exchange(&[
-                ("client_id", app.id),
-                ("client_secret", app.secret),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &token.refresh),
-            ])
+            .exchange(
+                app,
+                &[
+                    ("client_id", app.id),
+                    ("client_secret", app.secret),
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", &token.refresh),
+                ],
+            )
             .await?;
         let Some(fresh) = fresh else {
             self.store.delete(TOKEN).await?;
@@ -509,7 +537,7 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
         };
         self.store.clear().await?;
         let revoked = match (&token, self.app()) {
-            (Some(t), Ok(app)) => self.revoke(&app, &t.access).await,
+            (Some(t), Ok(app)) => self.revoke(&app, "grant", &t.access).await,
             _ => false,
         };
         Ok(json!({
@@ -519,14 +547,15 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
         }))
     }
 
-    async fn revoke(&self, app: &App<'_>, access: &str) -> bool {
+    /// `token`: this one alone. `grant`: everything the person agreed to for this App.
+    async fn revoke(&self, app: &App<'_>, what: &str, access: &str) -> bool {
         let basic = STANDARD.encode(format!("{}:{}", app.id, app.secret));
         let api = non_empty(&self.cfg.github_api).unwrap_or("https://api.github.com");
         let res = self
             .p
             .fetch(HttpRequest {
                 method: "DELETE".into(),
-                url: format!("{api}/applications/{}/grant", app.id),
+                url: format!("{api}/applications/{}/{what}", app.id),
                 headers: vec![
                     ("Accept".into(), "application/vnd.github+json".into()),
                     ("Authorization".into(), format!("Basic {basic}")),

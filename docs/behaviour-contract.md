@@ -177,7 +177,8 @@ Rust: `src/repository.rs`, `src/github.rs`. Tests: `src/tests/repository.rs`.
 ## Linking a person's GitHub account
 
 `POST https://link.internal/v1/link/<action>`, reachable only over a service
-binding, as above. The caller has already checked who the person is and names
+binding whose `props` say `{"github_link": true}`; any other caller gets
+`404 not_found`. The caller has already checked who the person is and names
 them in `person`. Each person has a Durable Object of their own (`GitHubLink`).
 Off (`503 linking_off`) until `GITHUB_LINK_CLIENT_ID` and
 `GITHUB_LINK_CLIENT_SECRET` are set: they belong to a second, read-only GitHub
@@ -205,7 +206,13 @@ App, never to the one that reviews.
   client secret unlinks everybody.
 - **Answers.** `409 not_linked` and `409 link_expired` mean "link again".
   `403 organisation_sign_in_required` means their organisation wants them signed
-  in there. Our own faults are `503` and never remove a link.
+  in there. Our own faults are `503` and remove no link, with one exception: if this
+  Worker stops between GitHub renewing a token and the new one being stored, the
+  old one is dead and the person links again.
+- **What traces keep.** The address of each request to GitHub, so the name of a
+  private repository but not its files: those are asked for by number.
+- A token that is replaced or cannot be kept is ended at GitHub. Every request
+  to GitHub gives up after 20 seconds.
 - A read with a question needs `repository_id`.
 
 Rust: `src/link.rs`, `src/repository.rs`. Tests: `src/tests/link.rs`.
