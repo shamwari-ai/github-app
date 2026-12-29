@@ -158,7 +158,7 @@ binding from another Worker: no route serves that host, and the same path on a
 public host is `404`. Checked before every other route; no CORS headers.
 
 Body `{"repository": "owner/name", "repository_id"?: number, "question"?: string}`.
-The answer is `{"repository": {id, full_name, description, default_branch, url}}`,
+The answer is `{"repository": {id, full_name, description, default_branch, url, private}}`,
 and with a question also `sha` and up to six `passages`
 (`path`, `start`, `end`, `text`, `url`), all read at that one commit.
 
@@ -173,6 +173,42 @@ and with a question also `sha` and up to six `passages`
 - The text was written by strangers. The caller must give it to a model as data.
 
 Rust: `src/repository.rs`, `src/github.rs`. Tests: `src/tests/repository.rs`.
+
+## Linking a person's GitHub account
+
+`POST https://link.internal/v1/link/<action>`, reachable only over a service
+binding, as above. The caller has already checked who the person is and names
+them in `person`. Each person has a Durable Object of their own (`GitHubLink`).
+Off (`503 linking_off`) until `GITHUB_LINK_CLIENT_ID` and
+`GITHUB_LINK_CLIENT_SECRET` are set: they belong to a second, read-only GitHub
+App, never to the one that reviews.
+
+| Action         | Body besides `person`                     | Answer                                               |
+| -------------- | ----------------------------------------- | ---------------------------------------------------- |
+| `start`        |                                           | `url`, GitHub's page to agree on                     |
+| `finish`       | `code`, `state`                           | `linked`, `login`                                    |
+| `status`       |                                           | `available`, `linked`, `login`; GitHub is not called |
+| `repositories` |                                           | `repositories`, `more`, `choose_url`                 |
+| `read`         | `repository`, `repository_id`, `question` | as `/v1/public`, for repositories they can open      |
+| `remove`       |                                           | `linked: false`, `revoked`, `settings_url`           |
+
+- **Whose access.** Every read uses the person's own token, so GitHub decides
+  each time what they may open. No answer is kept, and there is no fallback to
+  the App's own access.
+- **Who can finish.** GitHub sends the browser to a page of the app, which
+  finishes as whoever is signed in there. `state` is known only to the object of
+  the person who started, works once, and lasts ten minutes. PKCE is used.
+- **What is kept.** One record per person: the tokens and their GitHub name,
+  encrypted with AES-256-GCM under a key made from the client secret and the
+  person. Deleted when they unlink, when GitHub answers `401` or refuses to
+  renew, and when it can no longer be renewed (six months unused). Changing the
+  client secret unlinks everybody.
+- **Answers.** `409 not_linked` and `409 link_expired` mean "link again".
+  `403 organisation_sign_in_required` means their organisation wants them signed
+  in there. Our own faults are `503` and never remove a link.
+- A read with a question needs `repository_id`.
+
+Rust: `src/link.rs`, `src/repository.rs`. Tests: `src/tests/link.rs`.
 
 ## Webhook and the review agent
 
@@ -238,7 +274,7 @@ attribute. Rust: `src/tracing.rs`, spans opened by `Platform::in_span`.
 ## Secrets and configuration
 
 Secrets (never committed, never printed): `GITHUB_APP_PRIVATE_KEY`,
-`GITHUB_WEBHOOK_SECRET`, and the WorkOS values the repository treats as
+`GITHUB_WEBHOOK_SECRET`, `GITHUB_LINK_CLIENT_SECRET`, and the WorkOS values the repository treats as
 secrets (`WORKOS_AUTHORIZATION_SERVER`, `WORKOS_JWKS_URL`, `WORKOS_ISSUER`,
 `WORKOS_AUDIENCE`). Everything else is a public `[vars]` entry in
 `wrangler.toml`, which `wrangler deploy` replaces wholesale, so nothing public

@@ -97,6 +97,10 @@ WORKOS_ORG_ID = "org_01KRDAB894DJF5V38PT5617TV1"
 WORKOS_REQUIRED_ROLES = "platform-team"
 WORKOS_REQUIRED_PERMISSIONS = "github:access"
 
+# Where GitHub sends a person back after they link their account: a page of the
+# app, which finishes the link as the person signed in there.
+GITHUB_LINK_REDIRECT_URL = "https://shamwari.ai/chat/github/"
+
 # The reviewing model, as a Workers AI model id. A var, not a constant in
 # code, so the model can be changed — and two models compared on the same
 # pull request — without shipping new code.
@@ -185,6 +189,24 @@ REVIEW_ENABLED = "true"
 # (environment_01KQBBSMDHMT9Y5GVD8S1A3C0W, the Production environment holding
 # the Nyuchi Africa org). Until then WorkOS will not mint a token scoped to
 # this resource. /mcp stays locked while WORKOS_ISSUER is unset.
+
+# ---- Account linking (src/link.rs) ------------------------------------------
+# Each person's link to GitHub: one object per person, holding their encrypted
+# token and nothing about any repository.
+#
+# Off until three settings of the second, read-only GitHub App exist:
+# GITHUB_LINK_CLIENT_ID and GITHUB_LINK_APP_SLUG (public, for [vars]) and
+#
+#   GITHUB_LINK_CLIENT_SECRET  that App's client secret (a Worker secret).
+#                              Changing it signs everyone out of GitHub here:
+#                              the stored tokens are encrypted under it.
+[[durable_objects.bindings]]
+name = "GITHUB_LINK"
+class_name = "GitHubLink"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GitHubLink"]
 
 # ---- Review agent -----------------------------------------------------------
 # Workers AI. No API key: inference runs on the same platform as the worker

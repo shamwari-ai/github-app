@@ -2,17 +2,22 @@
 //! runtime. Everything it calls is plain Rust over [`Platform`].
 
 use crate::config::Config;
+use crate::link;
 use crate::platform::{HttpRequest, HttpResponse, Platform};
-use crate::router::{self, Req};
+use crate::router::{self, Req, Resp};
 use crate::tracing::SpanHandle;
 use crate::webhook::run_job;
+use futures_util::lock::Mutex;
 use js_sys::futures::JsFuture;
 use js_sys::{Function, Reflect, JSON};
 use serde_json::{Map, Value};
 use std::future::Future;
 use wasm_bindgen::{JsCast, JsValue};
 use worker::observability::enter_span_async;
-use worker::{event, Context, Env, Fetch, Headers, Method, RequestInit, Response, Result};
+use worker::{
+    durable_object, event, Context, DurableObject, Env, Fetch, Headers, Method, RequestInit,
+    Response, Result, State,
+};
 
 /// The Workers runtime behind [`Platform`].
 #[derive(Clone)]
@@ -143,6 +148,10 @@ fn config_from(env: &Env) -> Config {
         github_api: b("GITHUB_API"),
         github_token_permissions: b("GITHUB_TOKEN_PERMISSIONS"),
         github_webhook_secret: b("GITHUB_WEBHOOK_SECRET"),
+        github_link_client_id: b("GITHUB_LINK_CLIENT_ID"),
+        github_link_client_secret: b("GITHUB_LINK_CLIENT_SECRET"),
+        github_link_redirect_url: b("GITHUB_LINK_REDIRECT_URL"),
+        github_link_app_slug: b("GITHUB_LINK_APP_SLUG"),
         workos_jwks_url: b("WORKOS_JWKS_URL"),
         workos_issuer: b("WORKOS_ISSUER"),
         workos_audience: b("WORKOS_AUDIENCE"),
@@ -178,6 +187,13 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
         request.text().await.unwrap_or_default()
     };
 
+    // Account linking, over a service binding only (`link::INTERNAL_HOST`). Each
+    // person's link lives in an object of its own, named after them.
+    let parsed = url::Url::parse(&url).ok();
+    if let Some(u) = parsed.filter(|u| u.host_str() == Some(link::INTERNAL_HOST)) {
+        return to_link(&env, &method, u.path(), &body).await;
+    }
+
     let platform = WorkerPlatform { env: env.clone() };
     let cfg = config_from(&env);
     let outcome = router::handle(
@@ -200,7 +216,10 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
         });
     }
 
-    let resp = outcome.resp;
+    respond(outcome.resp)
+}
+
+fn respond(resp: Resp) -> Result<Response> {
     let mut out = if resp.body.is_empty() {
         Response::empty()?
     } else {
@@ -211,4 +230,90 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
         out.headers_mut().set(k, v)?;
     }
     Ok(out)
+}
+
+async fn to_link(env: &Env, method: &str, path: &str, body: &str) -> Result<Response> {
+    if method != "POST" {
+        return respond(link::refuse(405, "method_not_allowed"));
+    }
+    let Some(person) = link::person_of(body) else {
+        return respond(link::refuse(400, "invalid_request"));
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(JsValue::from_str(body)));
+    let request =
+        worker::Request::new_with_init(&format!("https://{}{path}", link::INTERNAL_HOST), &init)?;
+    env.durable_object("GITHUB_LINK")?
+        .get_by_name(&format!("person:{person}"))?
+        .fetch_with_request(request)
+        .await
+}
+
+/// One person's link to GitHub. Everything it decides is in `link`.
+#[durable_object]
+pub struct GitHubLink {
+    state: State,
+    env: Env,
+    lock: Mutex<()>,
+}
+
+struct ObjectStore(worker::Storage);
+
+impl link::Store for ObjectStore {
+    async fn get(&self, key: &str) -> std::result::Result<Option<String>, String> {
+        self.0.get(key).await.map_err(|e| e.to_string())
+    }
+    async fn put(&self, key: &str, value: &str) -> std::result::Result<(), String> {
+        self.0.put(key, value).await.map_err(|e| e.to_string())
+    }
+    async fn delete(&self, key: &str) -> std::result::Result<(), String> {
+        self.0
+            .delete(key)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    async fn clear(&self) -> std::result::Result<(), String> {
+        self.0.delete_all().await.map_err(|e| e.to_string())?;
+        self.0.delete_alarm().await.map_err(|e| e.to_string())
+    }
+    async fn clear_at(&self, ms: u64) -> std::result::Result<(), String> {
+        let at = js_sys::Date::new(&JsValue::from_f64(ms as f64));
+        self.0
+            .set_alarm(worker::ScheduledTime::new(at))
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl DurableObject for GitHubLink {
+    fn new(state: State, env: Env) -> Self {
+        Self {
+            state,
+            env,
+            lock: Mutex::new(()),
+        }
+    }
+
+    async fn fetch(&self, mut request: worker::Request) -> Result<Response> {
+        let path = request.path();
+        let body = request.text().await?;
+        let platform = WorkerPlatform {
+            env: self.env.clone(),
+        };
+        let link = link::Link {
+            p: &platform,
+            cfg: &config_from(&self.env),
+            store: &ObjectStore(self.state.storage()),
+            lock: &self.lock,
+        };
+        respond(link.handle(&path, &body).await)
+    }
+
+    /// Set for the moment what is stored stops being usable (`link::Store::clear_at`).
+    async fn alarm(&self) -> Result<Response> {
+        self.state.storage().delete_all().await?;
+        Response::ok("")
+    }
 }

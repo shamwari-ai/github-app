@@ -554,6 +554,7 @@ src/lib.rs            module list
 src/worker_entry.rs   the Workers entry point (wasm32 only): the one runtime touchpoint
 src/platform.rs       the Platform trait: HTTP, Workers AI, clock, tracing span
 src/config.rs         bindings: [vars] and secrets
+src/link.rs           a person's own GitHub account, for private repositories
 src/router.rs         routing, CORS, Origin, auth enforcement
 src/auth.rs           WorkOS token verification (shared logic with nyuchi-fly-mcp)
 src/github.rs         App JWT, scoped installation tokens, REST operations

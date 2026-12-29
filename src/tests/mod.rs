@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 mod a2a;
 mod auth;
 mod der;
+mod link;
 mod origin;
 mod policy;
 mod repository;

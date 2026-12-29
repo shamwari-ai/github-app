@@ -41,13 +41,23 @@ const MAX_WORDS: usize = 24;
 const TOP_LEVEL_NAMES: usize = 60;
 
 #[derive(Deserialize)]
-struct Ask {
-    repository: String,
+pub struct Ask {
+    pub repository: String,
     /// GitHub's number for the repository, once it has been chosen. A name can
     /// be given up and taken by somebody else; the number cannot.
-    repository_id: Option<u64>,
+    pub repository_id: Option<u64>,
     /// Absent: only describe the repository.
-    question: Option<String>,
+    pub question: Option<String>,
+}
+
+/// Whose access a read uses, which decides what may be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// The App's own token: public repositories and nothing else.
+    Public,
+    /// The token of the person asking (`link`): whatever GitHub lets that
+    /// token open. GitHub makes that check on every request below.
+    Person,
 }
 
 #[derive(Deserialize)]
@@ -90,7 +100,13 @@ pub async fn handle<P: Platform>(
     let Ok(ask) = serde_json::from_str::<Ask>(body) else {
         return Resp::json(400, &json!({ "error": "invalid_request" }));
     };
-    match read(p, cfg, &ask).await {
+    let answer = async {
+        github::resolve_repo(&ask.repository)?;
+        let token = github::public_read_token(p, cfg).await?;
+        read(p, cfg, &ask, &token, Reach::Public).await
+    }
+    .await;
+    match answer {
         Ok(v) => Resp::json(200, &v),
         Err(Failure::GitHub(e)) if e.status == 400 => {
             Resp::json(400, &json!({ "error": "invalid_repository" }))
@@ -109,12 +125,19 @@ fn not_found() -> Failure {
     GitHubError::new("no such public repository", 404).into()
 }
 
-async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
+pub async fn read<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    ask: &Ask,
+    token: &str,
+    reach: Reach,
+) -> GhResult<Value> {
     let (owner, name) = github::resolve_repo(&ask.repository)?;
-    let token = github::public_read_token(p, cfg).await?;
-    let repo = github::public_get(p, cfg, &token, &format!("/repos/{owner}/{name}")).await?;
+    let repo = github::read_json(p, cfg, token, &format!("/repos/{owner}/{name}")).await?;
     // Both, and both present: an answer that leaves either out is not a yes.
-    if repo["private"].as_bool() != Some(false) || repo["visibility"].as_str() != Some("public") {
+    let public =
+        repo["private"].as_bool() == Some(false) && repo["visibility"].as_str() == Some("public");
+    if reach == Reach::Public && !public {
         return Err(not_found());
     }
     let id = repo["id"].as_u64().ok_or_else(not_found)?;
@@ -131,36 +154,32 @@ async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
         "description": repo["description"].as_str().map(|d| clip(d, 300)),
         "default_branch": branch,
         "url": format!("https://github.com/{owner}/{name}"),
+        "private": !public,
     });
     let Some(question) = ask.question.as_deref() else {
         return Ok(json!({ "repository": about }));
     };
 
     let base = format!("/repos/{owner}/{name}");
-    let commit = match github::public_get(
-        p,
-        cfg,
-        &token,
-        &format!("{base}/commits/{}", encode(branch)),
-    )
-    .await
-    {
-        Ok(c) => c,
-        // GitHub's answer for a repository with no commits yet.
-        Err(Failure::GitHub(e)) if e.status == 409 => {
-            return Ok(json!({ "repository": about, "passages": [] }));
-        }
-        Err(e) => return Err(e),
-    };
+    let commit =
+        match github::read_json(p, cfg, token, &format!("{base}/commits/{}", encode(branch))).await
+        {
+            Ok(c) => c,
+            // GitHub's answer for a repository with no commits yet.
+            Err(Failure::GitHub(e)) if e.status == 409 => {
+                return Ok(json!({ "repository": about, "passages": [] }));
+            }
+            Err(e) => return Err(e),
+        };
     let sha = commit["sha"]
         .as_str()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| GitHubError::new("GitHub did not return a commit", 502))?;
     // Everything below is read at this one commit, so a link always shows what was quoted.
-    let tree = github::public_text(
+    let tree = github::read_text(
         p,
         cfg,
-        &token,
+        token,
         &format!("{base}/git/trees/{sha}?recursive=1"),
         false,
     )
@@ -172,9 +191,8 @@ async fn read<P: Platform>(p: &P, cfg: &Config, ask: &Ask) -> GhResult<Value> {
     let chosen = choose(&tree.tree, &want);
     let files = join_all(chosen.iter().map(|path| {
         let url = format!("{base}/contents/{}?ref={sha}", encode(path));
-        let token = &token;
         async move {
-            github::public_text(p, cfg, token, &url, true)
+            github::read_text(p, cfg, token, &url, true)
                 .await
                 .ok()
                 .map(|t| (path, t))
