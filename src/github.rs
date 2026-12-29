@@ -376,6 +376,124 @@ async fn installation_token<P: Platform>(
     Ok(token)
 }
 
+// ---------------------------------------------------------------------------
+// Public repositories, read for Shamwari's gateway (repository.rs)
+// ---------------------------------------------------------------------------
+
+/// The cache key of the public-read token. Not a repository name, so it can
+/// never be mistaken for one.
+const PUBLIC_TOKEN: &str = "*public*";
+
+/// A token that asks for `metadata: read` and nothing else. GitHub limits
+/// anonymous readers by address, and Workers share theirs; any installation's
+/// token lifts that. It does not hold the permission private contents need.
+pub async fn public_read_token<P: Platform>(p: &P, cfg: &Config) -> GhResult<String> {
+    if let Some((tok, expires)) = TOKEN_CACHE.with(|c| c.borrow().get(PUBLIC_TOKEN).cloned()) {
+        if expires.saturating_sub(60_000) > p.now_ms() {
+            return Ok(tok);
+        }
+    }
+    let auth = vec![(
+        "Authorization".to_owned(),
+        format!("Bearer {}", app_jwt(p, cfg)?),
+    )];
+    let installs = github_json(
+        p,
+        "GET",
+        format!("{}/app/installations?per_page=100", api(cfg)),
+        auth.clone(),
+        None,
+        "listing installations",
+    )
+    .await
+    .map_err(service_fault)?;
+    let id = installs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i.get("suspended_at").is_none_or(Value::is_null))
+        .find_map(|i| i["id"].as_u64())
+        .ok_or_else(|| GitHubError::new("the App has no active installation", 503))?;
+    let minted = github_json(
+        p,
+        "POST",
+        format!("{}/app/installations/{id}/access_tokens", api(cfg)),
+        auth,
+        Some(json!({ "permissions": { "metadata": "read" } }).to_string()),
+        "minting the public read token",
+    )
+    .await
+    .map_err(service_fault)?;
+    let token = minted["token"]
+        .as_str()
+        .ok_or_else(|| GitHubError::new("no token in installation token response", 502))?
+        .to_owned();
+    let expires = minted["expires_at"]
+        .as_str()
+        .and_then(parse_iso8601_ms)
+        .unwrap_or_else(|| p.now_ms() + 30 * 60_000);
+    TOKEN_CACHE.with(|c| {
+        c.borrow_mut()
+            .insert(PUBLIC_TOKEN.to_owned(), (token.clone(), expires));
+    });
+    Ok(token)
+}
+
+/// Our own credentials failing is our fault, never "no such repository".
+fn service_fault(e: Failure) -> Failure {
+    GitHubError::new(format!("public read token: {e}"), 503).into()
+}
+
+pub async fn public_get<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    token: &str,
+    path: &str,
+) -> GhResult<Value> {
+    github_json(
+        p,
+        "GET",
+        format!("{}{path}", api(cfg)),
+        vec![("Authorization".into(), format!("Bearer {token}"))],
+        None,
+        "public repository",
+    )
+    .await
+}
+
+/// The same as text: a file as it is (`raw`), or JSON for the caller to read into a type of its own.
+pub async fn public_text<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    token: &str,
+    path: &str,
+    raw: bool,
+) -> GhResult<String> {
+    let mut headers = default_headers();
+    set_header(&mut headers, "Authorization", &format!("Bearer {token}"));
+    if raw {
+        set_header(&mut headers, "Accept", "application/vnd.github.raw+json");
+    }
+    let res = net(
+        p,
+        HttpRequest {
+            method: "GET".into(),
+            url: format!("{}{path}", api(cfg)),
+            headers,
+            body: None,
+        },
+    )
+    .await?;
+    if !res.ok() {
+        return Err(GitHubError::new(
+            format!("public repository: HTTP {}", res.status),
+            res.status,
+        )
+        .into());
+    }
+    Ok(res.body)
+}
+
 /// Authenticated REST call against a repository granted by an installation.
 async fn repo_api<P: Platform>(
     p: &P,

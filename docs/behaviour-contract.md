@@ -151,6 +151,29 @@ transport error.
 
 Rust: `src/mcp.rs`. Tests: `src/tests/transport.rs`, `policy.rs`.
 
+## Public repositories, for Shamwari projects
+
+`POST https://repositories.internal/v1/public`, reachable only over a service
+binding from another Worker: no route serves that host, and the same path on a
+public host is `404`. Checked before every other route; no CORS headers.
+
+Body `{"repository": "owner/name", "repository_id"?: number, "question"?: string}`.
+The answer is `{"repository": {id, full_name, description, default_branch, url}}`,
+and with a question also `sha` and up to six `passages`
+(`path`, `start`, `end`, `text`, `url`), all read at that one commit.
+
+- **Public only.** Nothing in the repository is read until GitHub has answered
+  both `private: false` and `visibility: "public"`. A private, missing or
+  renumbered repository (`repository_id` differs) gets the same `404`.
+- **The token** is an installation token that asks for `metadata: read` alone.
+  It raises the rate limit; it does not carry the permission private contents need.
+- **Not opened:** symbolic links, generated and vendored files, binaries, files
+  over 200 kB, and files whose path suggests a secret.
+- Our own failures are `503`, never `404`.
+- The text was written by strangers. The caller must give it to a model as data.
+
+Rust: `src/repository.rs`, `src/github.rs`. Tests: `src/tests/repository.rs`.
+
 ## Webhook and the review agent
 
 `POST /webhook`, authenticated by `X-Hub-Signature-256` (HMAC-SHA256 over the

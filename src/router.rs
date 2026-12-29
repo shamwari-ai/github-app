@@ -7,6 +7,7 @@
 //!   GET  /.well-known/agent-card.json            A2A agent card
 //!   GET  /health                                 liveness probe (no auth)
 //!   GET  /github-app/{new,created,installed}     App setup pages
+//!   POST repositories.internal/v1/public         public repositories (service binding only)
 //!
 //! Pure over [`Req`] / [`Resp`] and the [`Platform`] trait, so the whole
 //! request path runs under `cargo test`. The Workers glue only converts
@@ -21,6 +22,7 @@ use crate::config::Config;
 use crate::mcp::{handle_mcp, PARSE_ERROR};
 use crate::origin::origin_allowed;
 use crate::platform::Platform;
+use crate::repository;
 use crate::setup::{app_created, app_new, HtmlResponse};
 use crate::webhook::{handle_webhook, Decision};
 use serde_json::{json, Value};
@@ -165,6 +167,12 @@ pub async fn handle<P: Platform>(p: &P, cfg: &Config, req: Req) -> Outcome {
         Err(_) => return done(json_cors(400, &json!({ "error": "bad request url" }))),
     };
     let path = url.path();
+
+    // Shamwari's gateway, over its service binding. No route serves this host,
+    // so a request from the internet cannot carry it. No CORS: never a browser.
+    if url.host_str() == Some(repository::INTERNAL_HOST) {
+        return done(repository::handle(p, cfg, &req.method, path, &req.body).await);
+    }
 
     if req.method == "OPTIONS" {
         return done(cors(Resp::empty(204)));
