@@ -11,6 +11,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod github;
+pub mod link;
 pub mod log;
 pub mod mcp;
 pub mod origin;

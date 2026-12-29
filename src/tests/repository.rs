@@ -7,6 +7,9 @@ use crate::repository::{choose, readable, words, Entry};
 use crate::router::{handle, Req};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const README: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const RATE_LIMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const LINK: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 fn cfg() -> Config {
     Config {
@@ -42,18 +45,18 @@ fn github(repo: Value) -> Mock {
         }
         if path.starts_with("/repos/acme/shop/git/trees/") {
             return ok(json!({ "tree": [
-                { "path": "README.md", "type": "blob", "mode": "100644", "size": 40 },
+                { "path": "README.md", "type": "blob", "sha": README, "mode": "100644", "size": 40 },
                 { "path": "src", "type": "tree" },
-                { "path": "src/rateLimit.ts", "type": "blob", "mode": "100644", "size": 90 },
+                { "path": "src/rateLimit.ts", "type": "blob", "sha": RATE_LIMIT, "mode": "100644", "size": 90 },
                 { "path": "src/other.ts", "type": "blob", "mode": "100644", "size": 90 },
-                { "path": "limit.md", "type": "blob", "mode": "120000", "size": 9 },
+                { "path": "limit.md", "type": "blob", "sha": LINK, "mode": "120000", "size": 9 },
                 { "path": ".env.production", "type": "blob", "mode": "100644", "size": 90 },
             ]}));
         }
-        if path.starts_with("/repos/acme/shop/contents/README.md") {
+        if path == format!("/repos/acme/shop/git/blobs/{README}") {
             return Some(HttpResponse { status: 200, body: "# Shop\nSells maize.".into() });
         }
-        if path.starts_with("/repos/acme/shop/contents/src/rateLimit.ts") {
+        if path == format!("/repos/acme/shop/git/blobs/{RATE_LIMIT}") {
             return Some(HttpResponse {
                 status: 200,
                 body: "// the limit is thirty orders a minute\nexport const ORDER_LIMIT = 30;".into(),
@@ -153,7 +156,7 @@ fn a_private_repository_answers_exactly_as_a_missing_one_and_is_not_read() {
             "{r}"
         );
         assert_eq!(
-            p.count("/git/trees/") + p.count("/contents/") + p.count("/commits/"),
+            p.count("/git/trees/") + p.count("/git/blobs/") + p.count("/commits/"),
             0,
             "{r}"
         );
@@ -168,7 +171,7 @@ fn a_name_that_now_belongs_to_another_repository_is_refused() {
         json!({ "repository": "acme/shop", "repository_id": 41, "question": "limit" }),
     );
     assert_eq!(status, 404);
-    assert_eq!(p.count("/contents/"), 0);
+    assert_eq!(p.count("/git/blobs/"), 0);
 }
 
 #[test]
@@ -227,6 +230,7 @@ fn blob(path: &str) -> Entry {
     Entry {
         path: path.into(),
         kind: "blob".into(),
+        sha: SHA.into(),
         mode: "100644".into(),
         size: 10,
     }
@@ -286,8 +290,10 @@ fn a_link_to_another_file_is_never_followed() {
         &p,
         json!({ "repository": "acme/shop", "question": "order limit" }),
     );
-    assert_eq!(p.count("/contents/limit.md"), 0);
-    assert_eq!(p.count("/contents/src/rateLimit.ts"), 1);
+    assert_eq!(p.count(LINK), 0);
+    assert_eq!(p.count(RATE_LIMIT), 1);
+    // Addresses are kept in traces: no file is asked for by its name.
+    assert_eq!(p.count("rateLimit"), 0);
     let mut e = blob("notes.md");
     e.mode = "120000".into();
     assert!(!readable(&e));

@@ -17,6 +17,16 @@ pub struct Config {
     /// SECRET. GitHub's webhook secret. Unset means /webhook answers 503.
     pub github_webhook_secret: Option<String>,
 
+    // ---- Account linking (`link`): a second, read-only GitHub App --------
+    /// Public. Unset: linking is off.
+    pub github_link_client_id: Option<String>,
+    /// SECRET. Also what each person's stored token is encrypted under.
+    pub github_link_client_secret: Option<String>,
+    /// Where GitHub sends the person back: a page of the app, never this Worker.
+    pub github_link_redirect_url: Option<String>,
+    /// The App's name in its GitHub address, for the "choose repositories" link.
+    pub github_link_app_slug: Option<String>,
+
     // ---- WorkOS (verification only) ------------------------------------
     pub workos_jwks_url: Option<String>,
     pub workos_issuer: Option<String>,

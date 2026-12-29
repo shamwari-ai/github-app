@@ -444,7 +444,7 @@ fn service_fault(e: Failure) -> Failure {
     GitHubError::new(format!("public read token: {e}"), 503).into()
 }
 
-pub async fn public_get<P: Platform>(
+pub async fn read_json<P: Platform>(
     p: &P,
     cfg: &Config,
     token: &str,
@@ -456,13 +456,13 @@ pub async fn public_get<P: Platform>(
         format!("{}{path}", api(cfg)),
         vec![("Authorization".into(), format!("Bearer {token}"))],
         None,
-        "public repository",
+        "repository read",
     )
     .await
 }
 
 /// The same as text: a file as it is (`raw`), or JSON for the caller to read into a type of its own.
-pub async fn public_text<P: Platform>(
+pub async fn read_text<P: Platform>(
     p: &P,
     cfg: &Config,
     token: &str,
@@ -485,11 +485,9 @@ pub async fn public_text<P: Platform>(
     )
     .await?;
     if !res.ok() {
-        return Err(GitHubError::new(
-            format!("public repository: HTTP {}", res.status),
-            res.status,
-        )
-        .into());
+        return Err(
+            GitHubError::new(format!("repository read: HTTP {}", res.status), res.status).into(),
+        );
     }
     Ok(res.body)
 }
