@@ -296,6 +296,25 @@ pub fn missing_permissions(
         .collect()
 }
 
+/// Exact differences, not the permissive read-vs-write comparison used for a
+/// token mint. An unexpectedly broader grant is reviewable even if tools work.
+pub fn permission_changes(
+    expected: &Map<String, Value>,
+    actual: &Map<String, Value>,
+) -> Vec<Value> {
+    let keys: std::collections::BTreeSet<_> = expected.keys().chain(actual.keys()).collect();
+    keys.into_iter()
+        .filter(|key| expected.get(*key) != actual.get(*key))
+        .map(|key| {
+            json!({
+                "permission": key,
+                "expected": expected.get(key),
+                "actual": actual.get(key),
+            })
+        })
+        .collect()
+}
+
 async fn installation_for<P: Platform>(
     p: &P,
     cfg: &Config,
@@ -738,17 +757,41 @@ pub async fn whoami<P: Platform>(p: &P, cfg: &Config) -> GhResult<Value> {
         "reading the authenticated App",
     )
     .await?;
-    let declared = app.get("permissions").cloned().unwrap_or_else(|| json!({}));
+    let declared = app
+        .get("permissions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| GitHubError::new("GitHub App permission metadata is missing", 502))?;
+    let manifest: Value = serde_json::from_str(crate::setup::MANIFEST)
+        .map_err(|_| Failure::Internal("invalid embedded App manifest".into()))?;
+    let expected = manifest["default_permissions"]
+        .as_object()
+        .ok_or_else(|| Failure::Internal("App manifest has no permission baseline".into()))?;
+    let registration_changes = permission_changes(expected, declared);
     let requested = requested_permissions(cfg);
-    let installation_list = github_json(
-        p,
-        "GET",
-        format!("{}/app/installations", api(cfg)),
-        vec![("Authorization".into(), format!("Bearer {jwt}"))],
-        None,
-        "listing the App's installations",
-    )
-    .await?;
+    let mut installation_list = Vec::new();
+    // A partial first page is not a complete permission audit. Bound the work
+    // and fail closed on an unexpectedly large or malformed response.
+    for page in 1..=100 {
+        let result = github_json(
+            p,
+            "GET",
+            format!("{}/app/installations?per_page=100&page={page}", api(cfg)),
+            vec![("Authorization".into(), format!("Bearer {jwt}"))],
+            None,
+            "listing the App's installations",
+        )
+        .await?;
+        let rows = result
+            .as_array()
+            .ok_or_else(|| GitHubError::new("GitHub returned an invalid installation list", 502))?;
+        installation_list.extend(rows.iter().cloned());
+        if rows.len() < 100 {
+            break;
+        }
+        if page == 100 {
+            return Err(GitHubError::new("installation audit exceeds page limit", 502).into());
+        }
+    }
 
     // Probe every installation rather than reporting the App alone: a token
     // mint asks for the WHOLE permission set at once, so one missing
@@ -756,11 +799,7 @@ pub async fn whoami<P: Platform>(p: &P, cfg: &Config) -> GhResult<Value> {
     // a permission does not mean the installation has accepted it.
     // `GET /app/installations` already carries what each installation holds,
     // so no further requests are needed.
-    let installations: Vec<Value> = installation_list
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+    let installations: Vec<Value> = installation_list.iter()
         .map(|install| {
             let granted = install
                 .get("permissions")
@@ -768,12 +807,22 @@ pub async fn whoami<P: Platform>(p: &P, cfg: &Config) -> GhResult<Value> {
                 .cloned()
                 .unwrap_or_default();
             let missing = missing_permissions(&requested, &granted);
+            // A normal organization installation does not grant enterprise
+            // permissions. Keep any actual excess grant visible regardless
+            // of its type; only enterprise requests are inapplicable here.
+            let is_enterprise = install["target_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("enterprise"))
+                || install.pointer("/account/type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("enterprise"));
+            let baseline: Map<String, Value> = expected.iter()
+                .filter(|(key, _)| is_enterprise || !key.starts_with("enterprise_"))
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
+            let grant_changes = permission_changes(&baseline, &granted);
             json!({
                 "account": install.pointer("/account/login").cloned().unwrap_or(Value::Null),
                 "installation_id": install.get("id").cloned().unwrap_or(Value::Null),
                 "repository_selection": install.get("repository_selection").cloned().unwrap_or(Value::Null),
                 "granted": granted,
                 "missing": missing,
+                "manifest_grant_changes": grant_changes,
                 "ok": missing.is_empty(),
             })
         })
@@ -791,11 +840,19 @@ pub async fn whoami<P: Platform>(p: &P, cfg: &Config) -> GhResult<Value> {
         "Every installation grants the permissions the scoped token asks for.".to_owned()
     } else {
         format!(
-            "Not ready: {}. A token mint requests the whole permission set at once, so any gap here fails EVERY tool on that installation, not only the ones needing the missing permission. Note that adding a permission to the App leaves the installation pending an owner's approval — \"granted\" above is what the installation actually holds, which is what matters.",
+            "Not ready: {}. A token mint requests the whole permission set at once, so any gap here fails EVERY tool on that installation, not only the ones needing the missing permission. Inspect the actual grants; GitHub can automatically accept changes for enterprise-owned Apps.",
             broken.join(", ")
         )
     };
-    let ready = broken.is_empty();
+    let ready = !installations.is_empty() && installations.iter().all(|i| i["ok"] == true);
+    let token_permissions_beyond_manifest = missing_permissions(&requested, expected);
+    let permission_review_required = !registration_changes.is_empty()
+        || !token_permissions_beyond_manifest.is_empty()
+        || installations.iter().any(|i| {
+            i["manifest_grant_changes"]
+                .as_array()
+                .is_none_or(|changes| !changes.is_empty())
+        });
     let mut app_info = Map::new();
     if let Some(s) = app.get("slug") {
         app_info.insert("slug".into(), s.clone());
@@ -806,7 +863,12 @@ pub async fn whoami<P: Platform>(p: &P, cfg: &Config) -> GhResult<Value> {
     Ok(json!({
         "app": app_info,
         "app_declared_permissions": declared,
+        "manifest_permissions": expected,
+        "registration_permission_changes": registration_changes,
+        "permission_review_required": permission_review_required,
+        "permission_review_note": "Differences from the checked-in manifest require an operator review. They do not imply a pending GitHub approval; enterprise-owner changes may take effect immediately. No grants or tokens were changed.",
         "token_permissions_requested": requested,
+        "token_permissions_beyond_manifest": token_permissions_beyond_manifest,
         "installations": installations,
         "ready": ready,
         "note": note,

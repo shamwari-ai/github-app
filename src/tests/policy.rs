@@ -165,6 +165,111 @@ fn an_empty_installation_misses_everything_requested() {
     );
 }
 
+// The manifest audit is separate from tool availability. Enterprise-owner
+// changes can be immediately effective; a wider grant is never described as
+// a pending GitHub approval without evidence.
+#[test]
+fn permission_audit_reports_actual_scope_even_when_tokens_remain_ready() {
+    let cfg = Config {
+        github_app_id: Some("123".into()),
+        github_app_private_key: Some(pem("PRIVATE KEY", &pkcs8_der(test_key()))),
+        ..Default::default()
+    };
+    let manifest: Value = serde_json::from_str(crate::setup::MANIFEST).unwrap();
+    let baseline = manifest["default_permissions"].clone();
+    let mut broader = baseline.clone();
+    broader["contents"] = json!("write");
+    broader["workflows"] = json!("write");
+    broader["enterprise_settings"] = json!("read");
+    let app = broader.clone();
+    let mut grant = broader.clone();
+    grant.as_object_mut().unwrap().remove("enterprise_settings");
+    let p = Mock::default().route(move |r| {
+        let body = if r.url.ends_with("/app") {
+            json!({"slug":"example-app","permissions":app})
+        } else if r.url.ends_with("/app/installations?per_page=100&page=1") {
+            json!([{"id":1,"account":{"login":"example"},"permissions":grant}])
+        } else {
+            return None;
+        };
+        Some(HttpResponse {
+            status: 200,
+            body: body.to_string(),
+        })
+    });
+    let report = run(crate::github::whoami(&p, &cfg)).unwrap();
+    assert_eq!(report["ready"], true);
+    assert_eq!(report["permission_review_required"], true);
+    assert_eq!(
+        report["registration_permission_changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        report["installations"][0]["manifest_grant_changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(report["installations"][0]["missing"], json!([]));
+    assert!(p.requests.borrow().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn permission_audit_paginates_and_does_not_hide_missing_grants() {
+    let cfg = Config {
+        github_app_id: Some("123".into()),
+        github_app_private_key: Some(pem("PRIVATE KEY", &pkcs8_der(test_key()))),
+        ..Default::default()
+    };
+    let manifest: Value = serde_json::from_str(crate::setup::MANIFEST).unwrap();
+    let baseline = manifest["default_permissions"].clone();
+    let p = Mock::default().route(move |r| {
+        let body = if r.url.ends_with("/app") {
+            json!({"permissions":baseline})
+        } else if r.url.ends_with("/app/installations?per_page=100&page=1") {
+            Value::Array(
+                (1..=100)
+                    .map(|id| json!({"id":id,"account":{"login":"fixture"},"permissions":baseline}))
+                    .collect(),
+            )
+        } else if r.url.ends_with("/app/installations?per_page=100&page=2") {
+            json!([{"id":101,"account":{"login":"missing"},"permissions":{"metadata":"read"}}])
+        } else {
+            return None;
+        };
+        Some(HttpResponse {
+            status: 200,
+            body: body.to_string(),
+        })
+    });
+    let report = run(crate::github::whoami(&p, &cfg)).unwrap();
+    assert_eq!(report["ready"], false);
+    assert_eq!(report["registration_permission_changes"], json!([]));
+    assert_eq!(report["permission_review_required"], true);
+    assert_eq!(report["installations"].as_array().unwrap().len(), 101);
+    assert_eq!(report["installations"][100]["ok"], false);
+}
+
+#[test]
+fn exact_permission_diff_detects_add_remove_and_upgrade() {
+    let diff = crate::github::permission_changes(
+        &m(&[("contents", "read"), ("issues", "write")]),
+        &m(&[("contents", "write"), ("workflows", "write")]),
+    );
+    assert_eq!(
+        diff,
+        vec![
+            json!({"permission":"contents","expected":"read","actual":"write"}),
+            json!({"permission":"issues","expected":"write","actual":null}),
+            json!({"permission":"workflows","expected":null,"actual":"write"}),
+        ]
+    );
+}
+
 // --- protected resource metadata -------------------------------------------
 
 #[test]

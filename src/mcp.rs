@@ -179,7 +179,7 @@ fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "shamwari_whoami",
             ann: READ,
-            description: "Verify the GitHub App credentials and report, for EVERY installation, whether it grants the permissions the scoped token asks for. Use this first when anything returns 422 or 404: a token mint requests the whole permission set in one call, so a single gap fails every tool on that installation, and a permission the App declares is not held until the installation owner accepts it.",
+            description: "Verify the GitHub App credentials and report, for EVERY installation, whether it grants the permissions the scoped token asks for. Use this first when anything returns 422 or 404: a token mint requests the whole permission set in one call, so a single gap fails every tool on that installation, and the installation's actual grants matter, and enterprise-owner changes may be accepted automatically. Also reports differences from the checked-in permission manifest for operator review; never changes grants.",
             fields: vec![],
         },
         ToolDef {

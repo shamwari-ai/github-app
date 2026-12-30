@@ -35,8 +35,10 @@ secrets, in one release. Nothing else in the code names an App.
 | `pull_requests` | write | Read PRs and diffs, post reviews, open and update PRs                                |
 | `issues`        | write | List, file and update issues, and comment on issues and PRs                          |
 
-It has no `workflows`, `administration` or `contents: write`, no organisation
-or enterprise permissions. It cannot merge or push, and the Worker refuses
+The manifest requests no `workflows`, `administration` or `contents: write`,
+organisation or enterprise permissions. The live registration can differ; do
+not confuse a narrowed token with the App's full grants. The review Worker
+uses restricted tokens and refuses
 `APPROVE`. `issues: write` is requested for the issue tools and for comments
 on issues and pull requests; the review agent itself needs only
 `pull_requests`, `contents: read` and `metadata`, because it posts a commit
@@ -72,8 +74,9 @@ runbook in [enterprise-app-setup.md](enterprise-app-setup.md).
 
 ## Installations
 
-The App is public: anyone may install it on their organisation. Installing
-it grants exactly what the installer selects — GitHub's own repository
+An enterprise-owned App is limited to that enterprise, regardless of the
+manifest's public flag. An installation grants the selected repositories and
+its accepted permissions — GitHub's own repository
 choice is the outer bound; there is no worker-side repository list. Each
 token the Worker mints is narrowed further, per repository and per
 permission, by `GITHUB_TOKEN_PERMISSIONS`.
@@ -84,3 +87,34 @@ permission, by `GITHUB_TOKEN_PERMISSIONS`.
   `scripts/github-app-convert.sh secrets`, then delete the old key on GitHub.
 - Webhook secret: set a new one in the App settings and in 1Password, then run
   the same command.
+
+## Permission changes and approvals
+
+The manifest is the reviewed baseline for this worker, not proof of the live
+registration. Before expanding access, record the exact old/new permissions,
+reason, affected installations and approval in a reviewed change. Do not
+expand the token's permission list until required approvals and actual grants
+are verified. Removing access can take effect immediately; inventory release
+and other consumers before narrowing a shared App's registration.
+
+GitHub ordinarily sends owners a request when adding permissions. However,
+[enterprise-owned Apps](https://docs.github.com/en/enterprise-cloud@latest/apps/maintaining-github-apps/modifying-a-github-app-registration#changing-the-permissions-of-a-github-app)
+automatically accept an enterprise owner's changes within that enterprise;
+an app manager can also automatically accept changes where they are an
+organization owner. Therefore absence of email is not proof of no change,
+and a deliberate change must have a separate recorded approval **before**
+the registration is saved. Never manufacture a new permission to force email.
+
+Use `shamwari_whoami` to compare the reviewed manifest, registered App
+permissions and actual installation grants. Tool readiness and requirement
+for operator review are separate fields. A broader installation may still
+support all scoped review operations; differences must not be treated as
+permission to use its extra access. The result is read-only, not a native
+GitHub permission request or a record of affirmative approval.
+
+The user-linked workspace app in [#64](https://github.com/shamwari-ai/github-app/issues/64)
+must separately use GitHub's actual authorization/installation flow, expose
+pending approval in the UI, handle signed installation lifecycle events
+(including `new_permissions_accepted`), and reconcile grants before enabling
+a capability. A GitHub webhook or successful review-token mint alone is not
+proof of an individual user's approval.
