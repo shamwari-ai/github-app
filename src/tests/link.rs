@@ -78,6 +78,10 @@ struct GitHub {
 }
 
 fn github() -> GitHub {
+    github_with_secret("the-client-secret".into())
+}
+
+fn github_with_secret(secret: String) -> GitHub {
     let n = Rc::new(Cell::new(0));
     let good = Rc::new(RefCell::new(String::new()));
     let renews = Rc::new(Cell::new(true));
@@ -90,7 +94,7 @@ fn github() -> GitHub {
                 url::form_urlencoded::parse(r.body.as_deref().unwrap().as_bytes())
                     .into_owned()
                     .collect();
-            if form.get("client_secret").map(String::as_str) != Some("the-client-secret") {
+            if form.get("client_secret").map(String::as_str) != Some(secret.as_str()) {
                 return res(200, json!({ "error": "incorrect_client_credentials" }));
             }
             if form.contains_key("refresh_token") {
@@ -573,7 +577,20 @@ fn transient_identity_failure_does_not_reuse_or_lose_the_refreshed_token() {
 
 #[test]
 fn legacy_record_backfills_identity_from_the_existing_token() {
-    let (g, m) = linked();
+    // Generate an ephemeral fixture key instead of passing a hard-coded
+    // cryptographic value directly into the storage encryption primitive.
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let secret = crate::util::b64url_encode(&bytes);
+    let g = github_with_secret(secret.clone());
+    let m = Mem::default();
+    let cfg = Config {
+        github_link_client_secret: Some(secret.clone()),
+        ..cfg()
+    };
+    // Simulate a token issued before the immutable ID was stored.
+    g.n.set(1);
+    *g.good.borrow_mut() = "access-1".into();
     let legacy = json!({
         "access":"access-1", "access_until":NOW_MS + 8 * HOUR,
         "refresh":"refresh-1", "refresh_until":NOW_MS + 15_897_600_000u64,
@@ -581,14 +598,12 @@ fn legacy_record_backfills_identity_from_the_existing_token() {
     });
     m.kept.borrow_mut().insert(
         "token".into(),
-        crate::link::seal_test_record("the-client-secret", "p_1", &legacy),
+        crate::link::seal_test_record(&secret, "p_1", &legacy),
     );
-    assert_eq!(call(&g, &m, "status", json!({})).1["login"], "tariro");
+    let ask = |action| call_with(&g, &cfg, &m, action, json!({"person":"p_1"}));
+    assert_eq!(ask("/v1/link/status").1["login"], "tariro");
     assert_eq!(g.n.get(), 1);
     g.p.now.set(NOW_MS + 8 * HOUR - 60_000);
     *g.identity.borrow_mut() = json!({"id":999,"login":"tariro"});
-    assert_eq!(
-        call(&g, &m, "repositories", json!({})).1["error"],
-        "not_linked"
-    );
+    assert_eq!(ask("/v1/link/repositories").1["error"], "not_linked");
 }
