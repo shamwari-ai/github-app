@@ -74,20 +74,27 @@ struct GitHub {
     n: Rc<Cell<u32>>,
     good: Rc<RefCell<String>>,
     renews: Rc<Cell<bool>>,
+    identity: Rc<RefCell<Value>>,
 }
 
 fn github() -> GitHub {
+    github_with_secret("the-client-secret".into())
+}
+
+fn github_with_secret(secret: String) -> GitHub {
     let n = Rc::new(Cell::new(0));
     let good = Rc::new(RefCell::new(String::new()));
     let renews = Rc::new(Cell::new(true));
-    let (n2, good2, renews2) = (n.clone(), good.clone(), renews.clone());
+    let identity = Rc::new(RefCell::new(json!({ "id": 9, "login": "tariro" })));
+    let (n2, good2, renews2, identity2) =
+        (n.clone(), good.clone(), renews.clone(), identity.clone());
     let p = Mock::default().route(move |r| {
         if r.url == "https://github.com/login/oauth/access_token" {
             let form: HashMap<String, String> =
                 url::form_urlencoded::parse(r.body.as_deref().unwrap().as_bytes())
                     .into_owned()
                     .collect();
-            if form.get("client_secret").map(String::as_str) != Some("the-client-secret") {
+            if form.get("client_secret").map(String::as_str) != Some(secret.as_str()) {
                 return res(200, json!({ "error": "incorrect_client_credentials" }));
             }
             if form.contains_key("refresh_token") {
@@ -115,7 +122,10 @@ fn github() -> GitHub {
             return res(401, json!({ "message": "Bad credentials" }));
         }
         match path {
-            "/user" => res(200, json!({ "id": 9, "login": "tariro" })),
+            "/user" => {
+                let identity = identity2.borrow();
+                if identity.is_null() { res(503, Value::Null) } else { res(200, identity.clone()) }
+            },
             "/user/installations?per_page=100" => res(
                 200,
                 json!({ "installations": [
@@ -147,7 +157,13 @@ fn github() -> GitHub {
             _ => res(404, json!({ "message": "Not Found" })),
         }
     });
-    GitHub { p, n, good, renews }
+    GitHub {
+        p,
+        n,
+        good,
+        renews,
+        identity,
+    }
 }
 
 fn call_with(g: &GitHub, cfg: &Config, m: &Mem, path: &str, body: Value) -> (u16, Value) {
@@ -504,4 +520,90 @@ fn the_public_address_does_not_serve_it() {
         },
     ));
     assert_eq!(out.resp.status, 404);
+}
+
+#[test]
+fn new_link_requires_a_positive_numeric_id() {
+    for identity in [
+        json!({"login":"tariro"}),
+        json!({"id":"9","login":"tariro"}),
+        json!({"id":0,"login":"tariro"}),
+    ] {
+        let (g, m) = (github(), Mem::default());
+        *g.identity.borrow_mut() = identity;
+        let state = start(&g, &m)["state"].clone();
+        assert_eq!(
+            call(&g, &m, "finish", json!({"code":"good-code","state":state})).0,
+            503
+        );
+        assert_eq!(dropped(&g), ["access-1"]);
+        assert_eq!(call(&g, &m, "status", json!({})).1["linked"], false);
+    }
+}
+
+#[test]
+fn refresh_preserves_numeric_identity_but_accepts_a_renamed_login() {
+    let (g, m) = linked();
+    g.p.now.set(NOW_MS + 8 * HOUR - 60_000);
+    *g.identity.borrow_mut() = json!({"id":9,"login":"renamed"});
+    assert_eq!(call(&g, &m, "repositories", json!({})).0, 200);
+    assert_eq!(call(&g, &m, "status", json!({})).1["login"], "renamed");
+    g.p.now.set(NOW_MS + 16 * HOUR - 120_000);
+    *g.identity.borrow_mut() = json!({"id":99,"login":"renamed"});
+    let before = g.p.count("/user/installations");
+    assert_eq!(
+        call(&g, &m, "repositories", json!({})).1["error"],
+        "not_linked"
+    );
+    assert_eq!(g.p.count("/user/installations"), before);
+    assert_eq!(dropped(&g), ["access-3"]);
+    assert_eq!(call(&g, &m, "status", json!({})).1["linked"], false);
+}
+
+#[test]
+fn transient_identity_failure_does_not_reuse_or_lose_the_refreshed_token() {
+    let (g, m) = linked();
+    g.p.now.set(NOW_MS + 8 * HOUR - 60_000);
+    *g.identity.borrow_mut() = Value::Null;
+    let before = g.p.count("/user/installations");
+    assert_eq!(call(&g, &m, "repositories", json!({})).0, 503);
+    assert_eq!(call(&g, &m, "status", json!({})).0, 503);
+    assert_eq!(g.p.count("/user/installations"), before);
+    assert_eq!(g.n.get(), 2);
+    *g.identity.borrow_mut() = json!({"id":9,"login":"tariro"});
+    assert_eq!(call(&g, &m, "repositories", json!({})).0, 200);
+    assert_eq!(g.n.get(), 2);
+}
+
+#[test]
+fn legacy_record_backfills_identity_from_the_existing_token() {
+    // Generate an ephemeral fixture key instead of passing a hard-coded
+    // cryptographic value directly into the storage encryption primitive.
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let secret = crate::util::b64url_encode(&bytes);
+    let g = github_with_secret(secret.clone());
+    let m = Mem::default();
+    let cfg = Config {
+        github_link_client_secret: Some(secret.clone()),
+        ..cfg()
+    };
+    // Simulate a token issued before the immutable ID was stored.
+    g.n.set(1);
+    *g.good.borrow_mut() = "access-1".into();
+    let legacy = json!({
+        "access":"access-1", "access_until":NOW_MS + 8 * HOUR,
+        "refresh":"refresh-1", "refresh_until":NOW_MS + 15_897_600_000u64,
+        "login":"old-login"
+    });
+    m.kept.borrow_mut().insert(
+        "token".into(),
+        crate::link::seal_test_record(&secret, "p_1", &legacy),
+    );
+    let ask = |action| call_with(&g, &cfg, &m, action, json!({"person":"p_1"}));
+    assert_eq!(ask("/v1/link/status").1["login"], "tariro");
+    assert_eq!(g.n.get(), 1);
+    g.p.now.set(NOW_MS + 8 * HOUR - 60_000);
+    *g.identity.borrow_mut() = json!({"id":999,"login":"tariro"});
+    assert_eq!(ask("/v1/link/repositories").1["error"], "not_linked");
 }

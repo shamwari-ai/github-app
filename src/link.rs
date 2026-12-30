@@ -80,6 +80,12 @@ struct Token {
     refresh: String,
     refresh_until: u64,
     login: String,
+    // Old encrypted records had only the mutable login. Backfill from /user,
+    // never from a request or a repository response.
+    #[serde(default)]
+    github_id: Option<u64>,
+    #[serde(default)]
+    pending_identity: bool,
 }
 
 #[derive(Deserialize)]
@@ -263,12 +269,10 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
             )
             .await?
             .ok_or(No::Expired)?;
-        let me = github::read_json(self.p, self.cfg, &token.access, "/user").await;
-        let Some(login) = me.ok().and_then(|v| v["login"].as_str().map(str::to_owned)) else {
+        if let Err(e) = self.identify(&mut token).await {
             self.revoke(&app, "token", &token.access).await;
-            return Err(No::Fault("GitHub did not say who signed in".into()));
-        };
-        token.login = login;
+            return Err(e);
+        }
         let before = self.stored(&app, person).await.ok();
         if let Err(e) = self.save(&app, person, &token).await {
             self.revoke(&app, "token", &token.access).await;
@@ -331,6 +335,8 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
                     refresh: refresh.into(),
                     refresh_until,
                     login: String::new(),
+                    github_id: None,
+                    pending_identity: true,
                 }))
             }
             // A token that never ends is not one to keep for somebody.
@@ -370,10 +376,61 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
         }
     }
 
+    /// The authenticated /user identity, not its mutable display login, is the
+    /// continuity check. No token can be used for a repository until verified.
+    async fn identify(&self, token: &mut Token) -> Result<(), No> {
+        let v = github::read_json(self.p, self.cfg, &token.access, "/user")
+            .await
+            .map_err(|e| match e {
+                Failure::GitHub(GitHubError { status: 401, .. }) => No::NotLinked,
+                _ => No::Fault("GitHub did not say who signed in".into()),
+            })?;
+        let id = v["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| No::Fault("GitHub account ID missing".into()))?;
+        let login = v["login"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| No::Fault("GitHub account login missing".into()))?;
+        if token.github_id.is_some_and(|known| known != id) {
+            return Err(No::NotLinked);
+        }
+        token.github_id = Some(id);
+        token.login = login.to_owned();
+        token.pending_identity = false;
+        Ok(())
+    }
+
+    async fn validate_stored(
+        &self,
+        app: &App<'_>,
+        person: &str,
+        mut token: Token,
+    ) -> Result<Token, No> {
+        match self.identify(&mut token).await {
+            Ok(()) => {
+                self.save(app, person, &token).await?;
+                Ok(token)
+            }
+            Err(No::NotLinked) => {
+                self.store.delete(TOKEN).await?;
+                self.revoke(app, "token", &token.access).await;
+                Err(No::NotLinked)
+            }
+            // Keep a pending token encrypted so a temporary /user outage can
+            // recover. It remains unusable for repository reads until checked.
+            Err(e) => Err(e),
+        }
+    }
+
     /// A token good for the next few minutes. The caller holds the lock.
     async fn renewed(&self, app: &App<'_>, person: &str) -> Result<Token, No> {
         let token = self.stored(app, person).await?;
         if token.access_until > self.p.now_ms() + RENEW_MS {
+            if token.pending_identity || token.github_id.is_none() {
+                return self.validate_stored(app, person, token).await;
+            }
             return Ok(token);
         }
         let fresh = self
@@ -393,11 +450,14 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
         };
         let fresh = Token {
             login: token.login,
+            github_id: token.github_id,
             ..fresh
         };
         // Before it is used: GitHub has already stopped honouring the old one.
+        // Persist the pending credential first so a transient /user failure
+        // will not lose the one-time refresh token.
         self.save(app, person, &fresh).await?;
-        Ok(fresh)
+        self.validate_stored(app, person, fresh).await
     }
 
     async fn token(&self, person: &str) -> Result<Token, No> {
@@ -445,7 +505,20 @@ impl<P: Platform, S: Store> Link<'_, P, S> {
         };
         let _held = self.lock.lock().await;
         match self.stored(&app, person).await {
-            Ok(t) => Ok(json!({ "available": true, "linked": true, "login": t.login })),
+            Ok(t) => {
+                let t = if t.pending_identity || t.github_id.is_none() {
+                    match self.renewed(&app, person).await {
+                        Ok(t) => t,
+                        Err(No::NotLinked) => {
+                            return Ok(json!({ "available": true, "linked": false }))
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    t
+                };
+                Ok(json!({ "available": true, "linked": true, "login": t.login }))
+            }
             Err(No::NotLinked) => Ok(json!({ "available": true, "linked": false })),
             Err(e) => Err(e),
         }
@@ -619,4 +692,9 @@ fn open(secret: &str, person: &str, sealed: &str) -> Option<Vec<u8>> {
             },
         )
         .ok()
+}
+
+#[cfg(test)]
+pub(crate) fn seal_test_record(secret: &str, person: &str, value: &Value) -> String {
+    seal(secret, person, &serde_json::to_vec(value).unwrap()).unwrap()
 }
