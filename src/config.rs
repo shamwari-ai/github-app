@@ -4,6 +4,21 @@
 //! place that needs it, with a message that says what to set, rather than
 //! stop the Worker from starting.
 
+/// The immutable target in an authenticated GitHub App webhook delivery.
+#[derive(Debug, Clone)]
+pub struct ReviewDelivery {
+    pub repository: String,
+    pub repository_id: u64,
+    pub installation_id: u64,
+    pub actor: Option<ReviewActor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewActor {
+    pub login: String,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     // ---- GitHub App (secret + public identity) -------------------------
@@ -46,6 +61,10 @@ pub struct Config {
     pub ai_gateway_id: Option<String>,
     /// Exactly `"false"` disables the reviewer.
     pub review_enabled: Option<String>,
+    /// A separate public reviewer serves only signed mention webhooks and health.
+    pub public_review_only: bool,
+    /// Derived from a verified webhook, never a binding or request parameter.
+    pub review_delivery: Option<ReviewDelivery>,
 }
 
 /// A config value that is set and non-empty (JavaScript `value || default`).

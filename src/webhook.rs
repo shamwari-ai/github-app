@@ -7,7 +7,7 @@
 //! pushed while a pull request was a draft is never read, so leaving draft
 //! reviews the whole pull request rather than only the last push.
 
-use crate::config::{non_empty, Config};
+use crate::config::{non_empty, Config, ReviewActor, ReviewDelivery};
 use crate::github::get_pull_request_head;
 use crate::platform::Platform;
 use crate::review::{review_pull_request, review_push, ReviewOptions};
@@ -317,11 +317,16 @@ pub fn verify_signature(secret: &str, raw_body: &str, header: Option<&str>) -> b
 }
 
 /// What the HTTP layer should answer, and what to run after answering.
+pub struct ReviewJob {
+    pub decision: Decision,
+    pub target: ReviewDelivery,
+}
+
 pub struct WebhookOutcome {
     pub status: u16,
     pub body: Value,
     /// Work to run after the response (`ctx.waitUntil`).
-    pub job: Option<Decision>,
+    pub job: Option<ReviewJob>,
 }
 
 fn out(status: u16, body: Value) -> WebhookOutcome {
@@ -363,6 +368,16 @@ pub fn handle_webhook(
         return out(400, json!({ "error": "body is not JSON" }));
     };
 
+    if cfg.review_enabled.as_deref() == Some("false") {
+        return out(200, json!({"ok": true, "skipped": "review disabled"}));
+    }
+    if cfg.public_review_only && event != Some("issue_comment") {
+        return out(
+            200,
+            json!({"ok": true, "skipped": "public reviewer requires an explicit mention"}),
+        );
+    }
+
     let configured = split_csv(cfg.review_trigger_associations.as_deref());
     let associations: Vec<String> = if configured.is_empty() {
         DEFAULT_TRIGGER_ASSOCIATIONS
@@ -388,21 +403,80 @@ pub fn handle_webhook(
         Decision::Mention { repo, number, .. } => (repo.clone(), *number, "mention"),
     };
 
-    // No worker-side repository list: the outer bound is what each
-    // installation grants (GitHub's own repository selection, chosen by
-    // whoever installs the App), so a delivery from any installed repository
-    // is queued; the token mint narrows it further, per repository.
+    // Bind the job to the immutable repository and installation in the signed
+    // payload. A name may be reused or transferred between tenants while a job
+    // is running. Missing or malformed identities cannot enqueue anything.
+    let Some(repository_id) = payload["repository"]["id"].as_u64().filter(|id| *id > 0) else {
+        return out(
+            200,
+            json!({"ok": true, "skipped": "missing repository identity"}),
+        );
+    };
+    let Some(installation_id) = payload["installation"]["id"].as_u64().filter(|id| *id > 0) else {
+        return out(
+            200,
+            json!({"ok": true, "skipped": "missing installation identity"}),
+        );
+    };
+    if crate::github::resolve_repo(&repo).is_err() || number == 0 {
+        return out(
+            200,
+            json!({"ok": true, "skipped": "invalid repository or pull request"}),
+        );
+    }
+    let actor = if kind == "mention" {
+        let user = &payload["comment"]["user"];
+        let Some(id) = user["id"].as_u64().filter(|id| *id > 0) else {
+            return out(
+                200,
+                json!({"ok": true, "skipped": "missing commenter identity"}),
+            );
+        };
+        let Some(login) = user["login"].as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }) else {
+            return out(
+                200,
+                json!({"ok": true, "skipped": "invalid commenter identity"}),
+            );
+        };
+        if user["type"].as_str() != Some("User") {
+            return out(
+                200,
+                json!({"ok": true, "skipped": "commenter is not a human user"}),
+            );
+        }
+        Some(ReviewActor {
+            id,
+            login: login.to_owned(),
+        })
+    } else {
+        None
+    };
+    let target = ReviewDelivery {
+        repository: repo.clone(),
+        repository_id,
+        installation_id,
+        actor,
+    };
     WebhookOutcome {
         status: 202,
         body: json!({ "ok": true, "queued": kind, "repo": repo, "pull_request": number }),
-        job: Some(decision),
+        job: Some(ReviewJob { decision, target }),
     }
 }
 
 /// Run the review a decision calls for. Never retries: a model call that
 /// failed on a malformed diff will fail the same way and this path is not rate
 /// limited. The absence of a comment is the signal.
-pub async fn run_job<P: Platform>(p: &P, cfg: &Config, d: &Decision) {
+pub async fn run_job<P: Platform>(p: &P, cfg: &Config, job: &ReviewJob) {
+    let mut scoped = cfg.clone();
+    scoped.review_delivery = Some(job.target.clone());
+    let cfg = &scoped;
+    let d = &job.decision;
     let (repo, number) = match d {
         Decision::Skip { .. } => return,
         Decision::Push { repo, number, .. }
@@ -436,7 +510,7 @@ pub async fn run_job<P: Platform>(p: &P, cfg: &Config, d: &Decision) {
             // by name overrides a rule that exists to prevent unasked-for
             // reviews.
             match get_pull_request_head(p, cfg, repo, *number).await {
-                Ok(head) => {
+                Ok(head) if head.state == "open" => {
                     review_pull_request(
                         p,
                         cfg,
@@ -453,6 +527,7 @@ pub async fn run_job<P: Platform>(p: &P, cfg: &Config, d: &Decision) {
                     )
                     .await
                 }
+                Ok(_) => return, // the pull request closed after the delivery
                 Err(e) => Err(e),
             }
         }
@@ -473,6 +548,16 @@ pub async fn run_job<P: Platform>(p: &P, cfg: &Config, d: &Decision) {
         }
         Decision::Skip { .. } => return,
     };
+    if cfg.public_review_only {
+        // Public customer repository names and GitHub responses are not
+        // written into the internal staff review logs.
+        if result.is_ok() {
+            crate::log::info("public review completed");
+        } else {
+            crate::log::error("public review failed");
+        }
+        return;
+    }
     match result {
         Ok(r) => crate::log::info(&format!(
             "reviewed {repo}#{number} {}",

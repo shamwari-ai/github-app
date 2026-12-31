@@ -24,7 +24,7 @@ use crate::origin::origin_allowed;
 use crate::platform::Platform;
 use crate::repository;
 use crate::setup::{app_created, app_new, HtmlResponse};
-use crate::webhook::{handle_webhook, Decision};
+use crate::webhook::{handle_webhook, ReviewJob};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -154,7 +154,7 @@ fn unauthorized(resource: &str, message: &str, invalid_token: bool) -> Resp {
 pub struct Outcome {
     pub resp: Resp,
     /// A webhook review to run after the response (`ctx.waitUntil`).
-    pub job: Option<Decision>,
+    pub job: Option<ReviewJob>,
 }
 
 fn done(resp: Resp) -> Outcome {
@@ -167,6 +167,11 @@ pub async fn handle<P: Platform>(p: &P, cfg: &Config, req: Req) -> Outcome {
         Err(_) => return done(json_cors(400, &json!({ "error": "bad request url" }))),
     };
     let path = url.path();
+    if cfg.public_review_only && !matches!(path, "/health" | "/webhook") {
+        // Public webhook reviewer is not the authenticated staff MCP, setup
+        // server, repository reader or customer account-link service.
+        return done(Resp::json(404, &json!({"error": "not_found"})));
+    }
 
     // Shamwari's gateway, over its service binding. No route serves this host,
     // so a request from the internet cannot carry it. No CORS: never a browser.
