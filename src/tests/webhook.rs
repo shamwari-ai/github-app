@@ -39,7 +39,8 @@ fn pr_with(over: Value) -> Value {
         "action": "synchronize",
         "before": "a".repeat(40),
         "after": "b".repeat(40),
-        "repository": { "full_name": "nyuchi/web-services" },
+        "repository": { "full_name": "nyuchi/web-services", "id": 101 },
+        "installation": { "id": 902 },
         "pull_request": { "number": 42, "draft": false, "state": "open", "head": { "sha": "b".repeat(40) } },
     });
     for (k, val) in over.as_object().unwrap() {
@@ -328,14 +329,18 @@ fn a_signed_pull_request_delivery_is_queued_with_202() {
     );
     assert_eq!(o.status, 202);
     assert_eq!(o.body["queued"], "push");
-    assert!(matches!(o.job, Some(Decision::Push { .. })));
+    assert!(matches!(
+        o.job.map(|j| j.decision),
+        Some(Decision::Push { .. })
+    ));
 }
 
 #[test]
 fn a_repository_from_any_installation_is_queued() {
     // No worker-side repository list: whoever installs the App chose the
     // repositories, so a delivery from any installed repository is queued.
-    let body = pr_with(json!({ "repository": { "full_name": "other/repo" } })).to_string();
+    let body =
+        pr_with(json!({ "repository": { "full_name": "other/repo", "id": 102 } })).to_string();
     let o = handle_webhook(
         &hook_cfg(),
         "POST",
@@ -346,7 +351,10 @@ fn a_repository_from_any_installation_is_queued() {
     assert_eq!(o.status, 202);
     assert_eq!(o.body["queued"], "push");
     assert_eq!(o.body["repo"], "other/repo");
-    assert!(matches!(o.job, Some(Decision::Push { .. })));
+    assert!(matches!(
+        o.job.map(|j| j.decision),
+        Some(Decision::Push { .. })
+    ));
 }
 
 #[test]
@@ -373,9 +381,10 @@ fn a_draft_delivery_is_acknowledged_but_not_queued() {
 fn comment_with(over: Value) -> Value {
     let mut v = json!({
         "action": "created",
-        "repository": { "full_name": "nyuchi/web-services" },
+        "repository": { "full_name": "nyuchi/web-services", "id": 101 },
+        "installation": { "id": 902 },
         "issue": { "number": 42, "state": "open", "pull_request": { "url": "https://api.github.com/…/pulls/42" } },
-        "comment": { "body": "@shamwari please take a look", "author_association": "OWNER", "user": { "login": "bryan", "type": "User" } },
+        "comment": { "body": "@shamwari please take a look", "author_association": "OWNER", "user": { "login": "bryan", "type": "User", "id": 123 } },
     });
     for (k, val) in over.as_object().unwrap() {
         v[k] = val.clone();
@@ -385,7 +394,7 @@ fn comment_with(over: Value) -> Value {
 
 fn comment(body: &str, assoc: &str, login: &str, ty: &str) -> Value {
     comment_with(
-        json!({ "comment": { "body": body, "author_association": assoc, "user": { "login": login, "type": ty } } }),
+        json!({ "comment": { "body": body, "author_association": assoc, "user": { "login": login, "type": ty, "id": 123 } } }),
     )
 }
 
@@ -528,4 +537,224 @@ fn the_handle_is_configurable_because_the_brand_is() {
         &assoc(),
     );
     assert!(matches!(x, Decision::Mention { .. }));
+}
+
+fn signed_job(cfg: &Config, event: &str, payload: &Value) -> crate::webhook::WebhookOutcome {
+    let body = payload.to_string();
+    handle_webhook(cfg, "POST", &body, Some(&sign(SECRET, &body)), Some(event))
+}
+
+#[test]
+fn public_reviewer_requires_a_human_mention_and_immutable_signed_ids() {
+    let cfg = Config {
+        public_review_only: true,
+        ..hook_cfg()
+    };
+    assert!(signed_job(&cfg, "pull_request", &pr()).job.is_none());
+    let v = comment_with(json!({}));
+    let o = signed_job(&cfg, "issue_comment", &v);
+    let job = o.job.unwrap();
+    assert_eq!(job.target.repository_id, 101);
+    assert_eq!(job.target.installation_id, 902);
+    assert_eq!(job.target.actor.unwrap().id, 123);
+    for missing in ["installation", "repository", "comment"] {
+        let mut invalid = v.clone();
+        invalid.as_object_mut().unwrap().remove(missing);
+        assert!(signed_job(&cfg, "issue_comment", &invalid).job.is_none());
+    }
+    let mut wrong = v.clone();
+    wrong["comment"]["user"]["id"] = Value::Null;
+    assert!(signed_job(&cfg, "issue_comment", &wrong).job.is_none());
+    wrong = v.clone();
+    wrong["repository"]["id"] = json!(0);
+    assert!(signed_job(&cfg, "issue_comment", &wrong).job.is_none());
+    wrong = v.clone();
+    wrong["comment"]["user"]["type"] = json!("Organization");
+    assert!(signed_job(&cfg, "issue_comment", &wrong).job.is_none());
+    assert!(signed_job(
+        &cfg,
+        "issue_comment",
+        &comment("@shamwari review", "NONE", "stranger", "User")
+    )
+    .job
+    .is_none());
+    let disabled = Config {
+        review_enabled: Some("false".into()),
+        ..cfg
+    };
+    assert!(signed_job(&disabled, "issue_comment", &v).job.is_none());
+}
+
+#[test]
+fn public_reviewer_does_not_serve_the_staff_mcp_or_linked_repo_routes() {
+    let p = Mock::default();
+    let cfg = Config {
+        public_review_only: true,
+        ..hook_cfg()
+    };
+    for url in [
+        "https://public.example/mcp",
+        "https://public.example/a2a",
+        "https://public.example/github-app/new",
+        "https://repositories.internal/v1/public",
+        "https://link.internal/v1/link/read",
+        "https://public.example/.well-known/oauth-protected-resource",
+    ] {
+        let o = run(crate::router::handle(
+            &p,
+            &cfg,
+            crate::router::Req {
+                method: "POST".into(),
+                url: url.into(),
+                headers: vec![],
+                body: "{}".into(),
+            },
+        ));
+        assert_eq!(o.resp.status, 404, "{url}");
+        assert!(o.job.is_none());
+    }
+    assert!(p.requests.borrow().is_empty());
+}
+
+fn public_review_cfg() -> Config {
+    Config {
+        public_review_only: true,
+        github_app_id: Some("5579098".into()),
+        ai_gateway_id: Some("synthetic-public-gateway".into()),
+        github_app_private_key: Some(pem("PRIVATE KEY", &pkcs8_der(test_key()))),
+        // Deliberately configured staff-like values; public runtime ignores them.
+        github_token_permissions: Some("contents:write,workflows:write,issues:write".into()),
+        ..hook_cfg()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TargetFault {
+    None,
+    AllRepos,
+    Install,
+    App,
+    Suspended,
+    RepoId,
+    TokenRepo,
+    NoTokenRepos,
+    ActorId,
+    ActorRole,
+}
+
+fn review_platform(fault: TargetFault) -> (Mock, std::rc::Rc<Cell<u32>>) {
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let ai_calls = calls.clone();
+    let platform = Mock::default().with_ai(move |_,_,_| {
+        ai_calls.set(ai_calls.get()+1);
+        Ok(json!({"response":{"summary":"Synthetic review","findings":[]}}))
+    }).route(move |r| {
+        let path = r.url.strip_prefix("https://api.github.com")?;
+        let body = match (r.method.as_str(), path) {
+            ("GET", "/repos/nyuchi/web-services/installation") => json!({
+                "id": if matches!(fault,TargetFault::Install) { 903 } else { 902 },
+                "repository_selection": if matches!(fault,TargetFault::AllRepos) { "all" } else { "selected" },
+                "app_id": if matches!(fault,TargetFault::App) { 42 } else { 5579098 },
+                "suspended_at": if matches!(fault,TargetFault::Suspended) { json!("2026-01-01") } else { Value::Null }
+            }),
+            ("POST", "/app/installations/902/access_tokens") => {
+                let sent: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                assert_eq!(sent,json!({"repository_ids":[101],"permissions":{"metadata":"read","contents":"read","pull_requests":"read","issues":"read"}}));
+                if matches!(fault,TargetFault::NoTokenRepos) { json!({"token":"scoped-test-token"}) } else {
+                    json!({"token":"scoped-test-token","repositories":[{"id":if matches!(fault,TargetFault::TokenRepo) { 102 } else { 101 }}]})
+                }
+            }
+            ("GET", "/repos/nyuchi/web-services") => json!({
+                "id": if matches!(fault,TargetFault::RepoId) { 102 } else { 101 },
+                "full_name":"nyuchi/web-services"
+            }),
+            ("GET", "/repos/nyuchi/web-services/collaborators/bryan/permission") => json!({
+                "permission":if matches!(fault,TargetFault::ActorRole) { "read" } else { "write" },
+                "user":{"id":if matches!(fault,TargetFault::ActorId) {999} else {123},"login":"bryan","type":"User"}
+            }),
+            ("GET", "/repos/nyuchi/web-services/pulls/42") => {
+                let accept_diff = r.headers.iter().any(|(k,v)| k=="Accept" && v.contains("diff"));
+                if accept_diff { return Some(HttpResponse{status:200,body:"diff --git a/example.rs b/example.rs\n--- a/example.rs\n+++ b/example.rs\n@@ -1 +1 @@\n-old\n+new\n".into()}); }
+                json!({"head":{"sha":"b".repeat(40)},"state":"open","draft":false})
+            },
+            ("POST", path) if path.ends_with("/comments") => json!({"id":1001}),
+            _ => return Some(HttpResponse{status:404,body:"{}".into()}),
+        };
+        Some(HttpResponse{status:200,body:body.to_string()})
+    });
+    (platform, calls)
+}
+
+#[test]
+fn review_execution_refuses_wrong_installations_replaced_repos_and_stale_actor_roles() {
+    for fault in [
+        TargetFault::Install,
+        TargetFault::AllRepos,
+        TargetFault::App,
+        TargetFault::Suspended,
+        TargetFault::RepoId,
+        TargetFault::TokenRepo,
+        TargetFault::NoTokenRepos,
+        TargetFault::ActorId,
+        TargetFault::ActorRole,
+    ] {
+        crate::github::clear_caches();
+        let cfg = public_review_cfg();
+        let job = signed_job(&cfg, "issue_comment", &comment_with(json!({})))
+            .job
+            .unwrap();
+        let (p, ai) = review_platform(fault);
+        run(crate::webhook::run_job(&p, &cfg, &job));
+        assert_eq!(ai.get(), 0);
+        assert_eq!(p.count("/pulls/42"), 0);
+        assert!(p
+            .requests
+            .borrow()
+            .iter()
+            .all(|r| !r.url.ends_with("/comments")));
+    }
+}
+
+#[test]
+fn public_review_uses_only_numeric_repo_grant_and_posts_only_the_target_commit() {
+    crate::github::clear_caches();
+    let cfg = public_review_cfg();
+    let job = signed_job(&cfg, "issue_comment", &comment_with(json!({})))
+        .job
+        .unwrap();
+    let (p, ai) = review_platform(TargetFault::None);
+    run(crate::webhook::run_job(&p, &cfg, &job));
+    assert_eq!(ai.get(), 1);
+    assert_eq!(p.count("/pulls/42"), 2);
+    let requests = p.requests.borrow();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "POST" && !r.url.ends_with("/access_tokens"))
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].url,
+        format!(
+            "https://api.github.com/repos/nyuchi/web-services/commits/{}/comments",
+            "b".repeat(40)
+        )
+    );
+    // Membership and tenant identity were rechecked even before the output.
+    assert_eq!(p.count("/collaborators/bryan/permission"), 3);
+}
+
+#[test]
+fn public_reviewer_rejects_write_paths_outside_commit_comment_even_in_process() {
+    let cfg = public_review_cfg();
+    let (p, ai) = review_platform(TargetFault::None);
+    let e = run(crate::github::create_issue(
+        &p,
+        &cfg,
+        "nyuchi/web-services",
+        serde_json::Map::new(),
+    ))
+    .unwrap_err();
+    assert!(e.to_string().contains("public reviewer"));
+    assert!(p.requests.borrow().is_empty());
+    assert_eq!(ai.get(), 0);
 }

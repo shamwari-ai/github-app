@@ -185,6 +185,8 @@ fn config_from(env: &Env) -> Config {
         review_trigger_associations: b("REVIEW_TRIGGER_ASSOCIATIONS"),
         ai_gateway_id: b("AI_GATEWAY_ID"),
         review_enabled: b("REVIEW_ENABLED"),
+        public_review_only: b("PUBLIC_REVIEW_ONLY").as_deref() == Some("true"),
+        review_delivery: None,
     }
 }
 
@@ -207,17 +209,17 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
 
     // Account linking, over a service binding only (`link::INTERNAL_HOST`). Each
     // person's link lives in an object of its own, named after them.
+    let cfg = config_from(&env);
     let parsed = url::Url::parse(&url).ok();
     if let Some(u) = parsed.filter(|u| u.host_str() == Some(link::INTERNAL_HOST)) {
         // As if there were no such address, for a binding that was not given this.
-        if !ctx.props::<link::Caller>().is_ok_and(|c| c.github_link) {
+        if cfg.public_review_only || !ctx.props::<link::Caller>().is_ok_and(|c| c.github_link) {
             return respond(link::refuse(404, "not_found"));
         }
         return to_link(&env, &method, u.path(), &body).await;
     }
 
     let platform = WorkerPlatform { env: env.clone() };
-    let cfg = config_from(&env);
     let outcome = router::handle(
         &platform,
         &cfg,

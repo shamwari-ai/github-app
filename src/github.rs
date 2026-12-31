@@ -30,6 +30,10 @@ pub type GhResult<T> = Result<T, Failure>;
 
 pub const DEFAULT_PERMISSIONS: &str =
     "pull_requests:write,issues:write,contents:read,metadata:read";
+/// Webhook-only reviews read diffs and create commit comments (Contents read
+/// suffices for the documented create endpoint). Never request write grants.
+pub const PUBLIC_REVIEW_PERMISSIONS: &str =
+    "pull_requests:read,issues:read,contents:read,metadata:read";
 
 fn api(cfg: &Config) -> &str {
     non_empty(&cfg.github_api).unwrap_or("https://api.github.com")
@@ -201,7 +205,11 @@ thread_local! {
 /// The permission set a minted token asks for: GITHUB_TOKEN_PERMISSIONS, or
 /// the default.
 pub fn requested_permissions(cfg: &Config) -> Map<String, Value> {
-    let spec = non_empty(&cfg.github_token_permissions).unwrap_or(DEFAULT_PERMISSIONS);
+    let spec = if cfg.public_review_only {
+        PUBLIC_REVIEW_PERMISSIONS
+    } else {
+        non_empty(&cfg.github_token_permissions).unwrap_or(DEFAULT_PERMISSIONS)
+    };
     let mut out = Map::new();
     for pair in split_csv(Some(spec)) {
         let mut it = pair.splitn(2, ':').map(str::trim);
@@ -339,6 +347,14 @@ async fn installation_token<P: Platform>(
     owner: &str,
     name: &str,
 ) -> GhResult<String> {
+    if let Some(scope) = &cfg.review_delivery {
+        return delivery_token(p, cfg, owner, name, scope).await;
+    }
+    if cfg.public_review_only {
+        return Err(
+            GitHubError::new("review requires an authenticated webhook target", 403).into(),
+        );
+    }
     let cache_key = format!("{owner}/{name}").to_lowercase();
     if let Some((tok, expires)) = TOKEN_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
         if expires.saturating_sub(60_000) > p.now_ms() {
@@ -393,6 +409,102 @@ async fn installation_token<P: Platform>(
         c.borrow_mut().insert(cache_key, (token.clone(), expires));
     });
     Ok(token)
+}
+
+/// A signed delivery can run after a repository changed names or installation.
+/// Never use the ordinary name-based token cache for it. Revalidate the actual
+/// installation and target each operation, then mint by repository ID. For
+/// mentions also recheck the current human's write-level repository role.
+async fn delivery_token<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    owner: &str,
+    name: &str,
+    scope: &crate::config::ReviewDelivery,
+) -> GhResult<String> {
+    let denied = || GitHubError::new("webhook target or actor not authorized", 403);
+    if !scope
+        .repository
+        .eq_ignore_ascii_case(&format!("{owner}/{name}"))
+    {
+        return Err(denied().into());
+    }
+    let app_id = cfg
+        .github_app_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .ok_or_else(denied)?;
+    let jwt = app_jwt(p, cfg)?;
+    let install = installation_for(p, cfg, owner, name, &jwt).await?;
+    if install["id"].as_u64() != Some(scope.installation_id)
+        || install["app_id"].as_u64() != Some(app_id)
+        || install.get("suspended_at") != Some(&Value::Null)
+        || (cfg.public_review_only && install["repository_selection"].as_str() != Some("selected"))
+    {
+        return Err(denied().into());
+    }
+    let minted = github_json(
+        p,
+        "POST",
+        format!(
+            "{}/app/installations/{}/access_tokens",
+            api(cfg),
+            scope.installation_id
+        ),
+        vec![
+            ("Authorization".into(), format!("Bearer {jwt}")),
+            ("Content-Type".into(), "application/json".into()),
+        ],
+        Some(
+            json!({
+                "repository_ids": [scope.repository_id],
+                "permissions": requested_permissions(cfg),
+            })
+            .to_string(),
+        ),
+        "minting a webhook-scoped installation token",
+    )
+    .await?;
+    // GitHub returns the repository grant when narrowing an installation token.
+    // If present it must confirm exactly one expected ID. The public reviewer
+    // requires that explicit grant instead of accepting absent metadata.
+    if let Some(repos) = minted.get("repositories").and_then(Value::as_array) {
+        if repos.len() != 1 || repos[0]["id"].as_u64() != Some(scope.repository_id) {
+            return Err(denied().into());
+        }
+    } else if cfg.public_review_only {
+        return Err(denied().into());
+    }
+    let token = minted["token"].as_str().ok_or_else(denied)?;
+    let metadata = read_json(p, cfg, token, &format!("/repos/{owner}/{name}")).await?;
+    if metadata["id"].as_u64() != Some(scope.repository_id)
+        || !metadata["full_name"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&scope.repository))
+    {
+        return Err(denied().into());
+    }
+    if let Some(actor) = &scope.actor {
+        let current = read_json(
+            p,
+            cfg,
+            token,
+            &format!(
+                "/repos/{owner}/{name}/collaborators/{}/permission",
+                actor.login
+            ),
+        )
+        .await?;
+        if current["user"]["id"].as_u64() != Some(actor.id)
+            || current["user"]["type"].as_str() != Some("User")
+            || !matches!(current["permission"].as_str(), Some("admin" | "write"))
+        {
+            return Err(denied().into());
+        }
+    } else if cfg.public_review_only {
+        return Err(denied().into());
+    }
+    Ok(token.into())
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +632,16 @@ async fn repo_api<P: Platform>(
     method: &str,
     body: Option<Value>,
 ) -> GhResult<Value> {
+    if cfg.public_review_only
+        && method != "GET"
+        && !(method == "POST"
+            && path
+                .strip_prefix("/commits/")
+                .and_then(|s| s.strip_suffix("/comments"))
+                .is_some_and(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        return Err(GitHubError::new("public reviewer may only post a commit comment", 403).into());
+    }
     let (owner, name) = resolve_repo(repo)?;
     let token = installation_token(p, cfg, &owner, &name).await?;
     let mut extra = vec![("Authorization".to_owned(), format!("Bearer {token}"))];

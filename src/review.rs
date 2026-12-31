@@ -512,6 +512,11 @@ fn model_for(cfg: &Config, opts: &ReviewOptions) -> String {
 /// diff reviewed twice is a person asking for a second opinion.
 pub fn gateway_options(cfg: &Config, repo: &str, opts: &ReviewOptions) -> Option<Value> {
     let id = non_empty(&cfg.ai_gateway_id)?;
+    if cfg.public_review_only {
+        // A customer's repository diff is not an internal gateway log. The
+        // Worker binding supports disabling the entire request/response log.
+        return Some(json!({"gateway": {"id": id, "skipCache": true, "collectLog": false}}));
+    }
     Some(json!({
         "gateway": {
             "id": id,
@@ -593,6 +598,12 @@ fn assert_runnable<P: Platform>(p: &P, cfg: &Config) -> Result<(), GitHubError> 
     if cfg.review_enabled.as_deref() == Some("false") {
         return Err(GitHubError::new(
             "the review agent is disabled (REVIEW_ENABLED=false)",
+            503,
+        ));
+    }
+    if cfg.public_review_only && non_empty(&cfg.ai_gateway_id).is_none() {
+        return Err(GitHubError::new(
+            "public reviewer requires a dedicated non-logging AI Gateway",
             503,
         ));
     }

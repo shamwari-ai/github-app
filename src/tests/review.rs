@@ -780,3 +780,18 @@ fn a_pkcs1_pem_from_github_works_as_it_is_downloaded() {
     };
     assert!(crate::github::app_jwt(&Mock::default(), &c).is_ok());
 }
+
+#[test]
+fn public_reviewer_gateway_never_collects_customer_diff_logs() {
+    let c = Config {
+        public_review_only: true,
+        ai_gateway_id: Some("synthetic-public-gateway".into()),
+        ..Default::default()
+    };
+    let options =
+        gateway_options(&c, "customer/private-example", &ReviewOptions::default()).unwrap();
+    assert_eq!(
+        options,
+        json!({"gateway": {"id":"synthetic-public-gateway","skipCache":true,"collectLog":false}})
+    );
+}
