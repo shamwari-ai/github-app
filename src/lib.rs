@@ -18,6 +18,7 @@ pub mod origin;
 pub mod platform;
 pub mod repository;
 pub mod review;
+pub mod review_ledger;
 pub mod router;
 pub mod setup;
 pub mod tracing;

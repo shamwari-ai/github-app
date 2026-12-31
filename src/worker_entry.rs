@@ -4,6 +4,7 @@
 use crate::config::Config;
 use crate::link;
 use crate::platform::{HttpRequest, HttpResponse, Platform};
+use crate::review_ledger::{self, Claim};
 use crate::router::{self, Req, Resp};
 use crate::tracing::SpanHandle;
 use crate::webhook::run_job;
@@ -233,6 +234,31 @@ async fn fetch(mut request: worker::Request, env: Env, ctx: Context) -> Result<R
     .await;
 
     if let Some(job) = outcome.job {
+        if cfg.public_review_only {
+            // No in-memory fallback. The commit-comment side effect may have
+            // happened even if the Worker died before returning its receipt.
+            let Some(claim) = job.public_claim.as_ref() else {
+                return respond(Resp::json(
+                    503,
+                    &serde_json::json!({"error":"review admission unavailable"}),
+                ));
+            };
+            match admit_public_review(&env, claim).await {
+                Ok(202) => {}
+                Ok(200) => {
+                    return respond(Resp::json(
+                        200,
+                        &serde_json::json!({"ok":true,"skipped":"duplicate, stale or quota limited"}),
+                    ))
+                }
+                _ => {
+                    return respond(Resp::json(
+                        503,
+                        &serde_json::json!({"error":"review admission unavailable"}),
+                    ))
+                }
+            }
+        }
         // Answer GitHub now; the review runs after (it takes far longer than
         // the ten seconds a webhook is allowed).
         ctx.wait_until(async move {
@@ -339,5 +365,97 @@ impl DurableObject for GitHubLink {
     async fn alarm(&self) -> Result<Response> {
         self.state.storage().delete_all().await?;
         Response::ok("")
+    }
+}
+
+/// Only the Worker that verified the signed webhook can reach this object.
+async fn admit_public_review(env: &Env, claim: &Claim) -> Result<u16> {
+    let namespace = env.durable_object(review_ledger::BINDING)?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(JsValue::from_str(&serde_json::to_string(claim)?)));
+    let request = worker::Request::new_with_init("https://review-ledger.internal/admit", &init)?;
+    let response = namespace
+        .get_by_name(&claim.object_name())?
+        .fetch_with_request(request)
+        .await?;
+    Ok(response.status_code())
+}
+
+/// One app-installation tenant per object, deliberately separate from the
+/// person's OAuth credential object. No repository payload is stored.
+#[durable_object]
+pub struct PublicReviewLedger {
+    state: State,
+    env: Env,
+}
+impl DurableObject for PublicReviewLedger {
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
+    }
+    async fn fetch(&self, mut request: worker::Request) -> Result<Response> {
+        if request.method() != Method::Post
+            || request.path() != "/admit"
+            || !config_from(&self.env).public_review_only
+        {
+            return Response::error("not found", 404);
+        }
+        let Ok(claim) = serde_json::from_str::<Claim>(&request.text().await?) else {
+            return Response::error("invalid claim", 400);
+        };
+        let cfg = config_from(&self.env);
+        if cfg
+            .github_app_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            != Some(claim.app_id)
+            || !claim.valid_ids()
+            || self.state.id().to_string()
+                != self
+                    .env
+                    .durable_object(review_ledger::BINDING)?
+                    .id_from_name(&claim.object_name())?
+                    .to_string()
+        {
+            return Response::error("invalid scope", 403);
+        }
+        let now = js_sys::Date::now() as u64;
+        if !claim.fresh(now) {
+            return Response::ok("skipped");
+        }
+        // SQLite operations below are synchronous. The admission is a single
+        // conditional INSERT and Cloudflare's output gate makes it durable
+        // before the Worker receives the success response.
+        use worker::SqlStorageValue as Sql;
+        let sql = self.state.storage().sql();
+        let to_sql = |n: u64| Sql::try_from_i64(i64::try_from(n).unwrap_or(i64::MAX));
+        sql.exec(review_ledger::SCHEMA, None)?;
+        let daily = to_sql(now.saturating_sub(review_ledger::DAY_MS))?;
+        sql.exec(
+            review_ledger::PRUNE,
+            Some(vec![daily.clone(), daily.clone()]),
+        )?;
+        let admitted = sql
+            .exec(
+                review_ledger::ADMIT,
+                Some(vec![
+                    Sql::from(claim.repository_id.to_string()),
+                    Sql::from(claim.comment_id.to_string()),
+                    to_sql(claim.created_ms)?,
+                    to_sql(now)?,
+                    to_sql(now.saturating_sub(review_ledger::HOUR_MS))?,
+                    Sql::from(review_ledger::INSTALL_HOURLY),
+                    daily,
+                    Sql::from(review_ledger::INSTALL_DAILY),
+                    Sql::from(review_ledger::REPO_HOURLY),
+                    Sql::from(review_ledger::REPO_DAILY),
+                ]),
+            )?
+            .to_array::<Value>()?;
+        if admitted.len() == 1 {
+            Ok(Response::ok("admitted")?.with_status(202))
+        } else {
+            Response::ok("skipped")
+        }
     }
 }
