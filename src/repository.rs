@@ -163,6 +163,13 @@ pub async fn read<P: Platform>(
     };
 
     let base = format!("/repos/{owner}/{name}");
+    // Issue and pull-request questions need live GitHub metadata, not a scan
+    // of the default branch. This stays after visibility and stable-ID checks
+    // and uses exactly the same caller's token, never the review App's token.
+    if let Some(work) = WorkAsk::from_question(question) {
+        let passages = work_passages(p, cfg, token, &base, full_name, work).await?;
+        return Ok(json!({ "repository": about, "passages": passages }));
+    }
     let commit =
         match github::read_json(p, cfg, token, &format!("{base}/commits/{}", encode(branch))).await
         {
@@ -232,6 +239,250 @@ pub async fn read<P: Platform>(
         })
     }));
     Ok(json!({ "repository": about, "sha": sha, "passages": out }))
+}
+
+/// This bounded reader answers explicit questions about the repository's
+/// issues or pull requests. No free-form API paths, cross-repo searches or
+/// mutation operations are accepted. A list is a sample, not an exhaustive
+/// enumeration, because GitHub also mixes PRs into its issues list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkKind {
+    Issue,
+    Pull,
+}
+
+#[derive(Debug)]
+struct WorkAsk {
+    kinds: Vec<WorkKind>,
+    number: Option<u64>,
+    more_numbers: bool,
+    comments: bool,
+    state: &'static str,
+}
+
+impl WorkAsk {
+    fn from_question(question: &str) -> Option<Self> {
+        let normalized = question.to_lowercase();
+        let words: HashSet<_> = normalized
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect();
+        let numbers = regex::Regex::new(
+            r"(?-u:\b(?:pull\s+requests?|prs?|issues?)\s*#?([0-9]+)\b|#([0-9]+))",
+        )
+        .expect("fixed regex");
+        let mut ids = numbers
+            .captures_iter(&normalized)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2))?.as_str().parse::<u64>().ok())
+            .filter(|n| *n > 0);
+        let number = ids.next();
+        let more_numbers = ids.any(|n| Some(n) != number);
+        let issues = words.contains("issues")
+            || (words.contains("issue")
+                && (number.is_some()
+                    || words.contains("github")
+                    || words.contains("open")
+                    || words.contains("closed")
+                    || words.contains("list")));
+        let pulls = words.contains("pull")
+            && (words.contains("request") || words.contains("requests"))
+            || words.contains("pr")
+            || words.contains("prs");
+        if !issues && !pulls {
+            return None;
+        }
+        // A request naming multiple work types with a specific number is
+        // ambiguous. Treat GitHub's issue and PR namespace as one, then prefer
+        // the explicitly named PR endpoint (a PR is also an issue).
+        let kinds = if pulls && (number.is_some() || !issues) {
+            vec![WorkKind::Pull]
+        } else if pulls {
+            vec![WorkKind::Pull, WorkKind::Issue]
+        } else {
+            vec![WorkKind::Issue]
+        };
+        // Closed is not necessarily merged. The text emitted below explains
+        // what was actually requested and never infers that closure is merge.
+        let state = if words.contains("all") {
+            "all"
+        } else if words.contains("closed") || words.contains("merged") {
+            "closed"
+        } else {
+            "open"
+        };
+        Some(Self {
+            kinds,
+            number,
+            more_numbers,
+            comments: words.contains("comment")
+                || words.contains("comments")
+                || words.contains("discussion"),
+            state,
+        })
+    }
+}
+
+impl WorkKind {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Issue => "issues",
+            Self::Pull => "pulls",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Issue => "Issue",
+            Self::Pull => "Pull request",
+        }
+    }
+
+    fn page(self) -> &'static str {
+        match self {
+            Self::Issue => "issues",
+            Self::Pull => "pull",
+        }
+    }
+}
+
+const WORK_LIST_LIMIT: usize = 10;
+const WORK_BODY_CHARS: usize = 900;
+
+fn work_text(v: &Value, field: &str, max: usize) -> String {
+    let text = v[field].as_str().unwrap_or("");
+    if text.contains('\0') || text.contains("PRIVATE KEY-----") {
+        return "[omitted]".into();
+    }
+    clip(text, max)
+}
+
+fn work_summary(kind: WorkKind, v: &Value, detail: bool) -> Option<String> {
+    // GitHub's issue list includes pull requests; don't call one an issue.
+    if kind == WorkKind::Issue && v.get("pull_request").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
+    let number = v["number"].as_u64().filter(|n| *n > 0)?;
+    let state = v["state"]
+        .as_str()
+        .filter(|s| matches!(*s, "open" | "closed"))?;
+    let headline = work_text(v, "title", 160);
+    if headline.is_empty() {
+        return None;
+    }
+    let mut text = format!("{} #{} [{}]: {}", kind.label(), number, state, headline);
+    if kind == WorkKind::Pull && v["draft"].as_bool() == Some(true) {
+        text.push_str(" (draft)");
+    }
+    if kind == WorkKind::Pull && v["merged_at"].is_string() {
+        text.push_str(" (merged)");
+    }
+    let updated = work_text(v, "updated_at", 40);
+    if !updated.is_empty() {
+        text.push_str(&format!("; updated {updated}"));
+    }
+    if detail {
+        let body = work_text(v, "body", WORK_BODY_CHARS);
+        if !body.is_empty() {
+            text.push('\n');
+            text.push_str(&body);
+        }
+    }
+    Some(text)
+}
+
+async fn work_passages<P: Platform>(
+    p: &P,
+    cfg: &Config,
+    token: &str,
+    base: &str,
+    full_name: &str,
+    ask: WorkAsk,
+) -> GhResult<Vec<Value>> {
+    let link = format!("https://github.com/{full_name}");
+    let mut passages = Vec::new();
+    for kind in ask.kinds {
+        let endpoint = kind.endpoint();
+        if let Some(number) = ask.number {
+            let v =
+                github::read_json(p, cfg, token, &format!("{base}/{endpoint}/{number}")).await?;
+            if v["number"].as_u64() != Some(number) {
+                return Err(not_found());
+            }
+            let text = work_summary(kind, &v, true).ok_or_else(not_found)?;
+            let text = if ask.more_numbers {
+                format!("{text}\nOnly the first requested number was read; no other items or actions were performed.")
+            } else {
+                format!("{text}\nRead-only snapshot; no GitHub action was performed.")
+            };
+            passages.push(json!({
+                "path": format!("{} #{number}", kind.label()),
+                "text": text,
+                "url": format!("{link}/{}/{number}", kind.page()),
+            }));
+            if ask.comments {
+                // Issue conversation comments use /issues/{number}/comments
+                // for both ordinary issues and pull requests. GET only; a
+                // request to post a comment is still a read-only snapshot.
+                let v = github::read_json(
+                    p,
+                    cfg,
+                    token,
+                    &format!("{base}/issues/{number}/comments?per_page=5"),
+                )
+                .await?;
+                let comments = v
+                    .as_array()
+                    .ok_or_else(|| GitHubError::new("GitHub did not return comments", 502))?;
+                let mut text =
+                    "Conversation comments (first five GitHub entries, not exhaustive; read-only):"
+                        .to_owned();
+                for comment in comments.iter().take(5) {
+                    let author = work_text(&comment["user"], "login", 60);
+                    let body = work_text(comment, "body", 260);
+                    if !body.is_empty() {
+                        text.push_str(&format!("\n{author}: {body}"));
+                    }
+                }
+                if comments.is_empty() {
+                    text.push_str("\nNo comments in this page.");
+                }
+                passages.push(json!({
+                    "path": format!("{} #{number} comments", kind.label()),
+                    "text": clip(&text, PASSAGE_CHARS),
+                    "url": format!("{link}/{}/{number}", kind.page()),
+                }));
+            }
+        } else {
+            let url = format!(
+                "{base}/{endpoint}?state={}&sort=updated&direction=desc&per_page={WORK_LIST_LIMIT}",
+                ask.state
+            );
+            let v = github::read_json(p, cfg, token, &url).await?;
+            let rows = v
+                .as_array()
+                .ok_or_else(|| GitHubError::new("GitHub did not return a work list", 502))?;
+            let mut text = format!(
+                "Recent {} list (state={}, at most {WORK_LIST_LIMIT} GitHub entries, not exhaustive; closed does not mean merged):",
+                kind.label().to_lowercase(), ask.state
+            );
+            let mut count = 0;
+            for row in rows.iter().take(WORK_LIST_LIMIT) {
+                if let Some(line) = work_summary(kind, row, false) {
+                    text.push('\n');
+                    text.push_str(&line);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                text.push_str("\nNo matching items in this page.");
+            }
+            passages.push(json!({
+                "path": format!("{} list", kind.label()),
+                "text": clip(&text, PASSAGE_CHARS),
+                "url": format!("{link}/{endpoint}"),
+            }));
+        }
+    }
+    Ok(passages)
 }
 
 fn is_sha(s: &str) -> bool {

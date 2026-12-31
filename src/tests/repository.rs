@@ -40,6 +40,22 @@ fn github(repo: Value) -> Mock {
         if path == "/repos/acme/shop" {
             return ok(repo.clone());
         }
+        if path == "/repos/acme/shop/issues/7/comments?per_page=5" {
+            return ok(json!([{"user":{"login":"synthetic"},"body":"Synthetic comment"}]));
+        }
+        if path == "/repos/acme/shop/issues/5" {
+            return ok(json!({"number":5,"title":"Repair dashboard","state":"open","body":"Synthetic issue body","updated_at":"2026-12-31T03:00:00Z"}));
+        }
+        if path == "/repos/acme/shop/pulls/7" {
+            return ok(json!({"number":7,"title":"Repair navigation","state":"closed","merged_at":"2026-12-31T03:00:00Z","body":"Synthetic PR body"}));
+        }
+        if path.starts_with("/repos/acme/shop/issues?") {
+            return ok(json!([{"number":5,"title":"Repair dashboard","state":"open"},
+                {"number":7,"title":"PR must not be called issue","state":"open","pull_request":{}}]));
+        }
+        if path.starts_with("/repos/acme/shop/pulls?") {
+            return ok(json!([{"number":7,"title":"Repair navigation","state":"open","draft":true}]));
+        }
         if path == "/repos/acme/shop/commits/main" {
             return ok(json!({ "sha": SHA }));
         }
@@ -303,4 +319,110 @@ fn a_link_to_another_file_is_never_followed() {
 fn a_very_long_question_is_matched_on_its_first_words() {
     let long: String = (0..2_000).map(|i| format!("word{i} ")).collect();
     assert_eq!(words(&long).len(), 24);
+}
+
+#[test]
+fn live_work_context_reads_only_the_selected_repo_and_uses_read_only_paths() {
+    let p = github(public());
+    let (status, v) = ask(
+        &p,
+        json!({"repository":"acme/shop","repository_id":42,"question":"Show open issues and PRs"}),
+    );
+    assert_eq!(status, 200);
+    let out = v["passages"].as_array().unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out
+        .iter()
+        .any(|p| p["text"].as_str().unwrap().contains("Repair dashboard")));
+    assert!(out
+        .iter()
+        .any(|p| p["text"].as_str().unwrap().contains("Repair navigation")));
+    assert!(out
+        .iter()
+        .all(|p| p["text"].as_str().unwrap().contains("not exhaustive")));
+    assert!(!v.to_string().contains("PR must not be called issue"));
+    assert_eq!(p.count("/git/trees/"), 0);
+    assert_eq!(p.count("/repos/acme/shop/issues?state=open"), 1);
+    assert_eq!(p.count("/repos/acme/shop/pulls?state=open"), 1);
+    assert!(p
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.url.contains("/repos/"))
+        .all(|r| r.method == "GET"));
+}
+
+#[test]
+fn live_work_detail_returns_exact_number_and_canonical_url() {
+    let (status, v) = ask(
+        &github(public()),
+        json!({"repository":"acme/shop","repository_id":42,"question":"Read PR 7 and comment on it"}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        v["passages"][0]["url"],
+        "https://github.com/acme/shop/pull/7"
+    );
+    assert!(v["passages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Synthetic PR body"));
+    assert!(v["passages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("no GitHub action"));
+    assert!(v["passages"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Synthetic comment"));
+    let (status, v) = ask(
+        &github(public()),
+        json!({"repository":"acme/shop","repository_id":42,"question":"Read issue #5"}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        v["passages"][0]["url"],
+        "https://github.com/acme/shop/issues/5"
+    );
+    assert!(v["passages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Synthetic issue body"));
+}
+
+#[test]
+fn denied_or_replaced_repository_never_reads_work_items() {
+    let p = github(public());
+    assert_eq!(
+        ask(
+            &p,
+            json!({"repository":"acme/shop","repository_id":41,"question":"List PRs"})
+        )
+        .0,
+        404
+    );
+    assert_eq!(p.count("/pulls"), 0);
+    let private =
+        github(json!({"id":42,"full_name":"acme/shop","private":true,"visibility":"private"}));
+    assert_eq!(
+        ask(
+            &private,
+            json!({"repository":"acme/shop","repository_id":42,"question":"Read issue #5"})
+        )
+        .0,
+        404
+    );
+    assert_eq!(private.count("/issues"), 0);
+}
+
+#[test]
+fn general_code_question_with_singular_issue_is_still_a_code_read() {
+    let p = github(public());
+    let (status, _) = ask(
+        &p,
+        json!({"repository":"acme/shop","repository_id":42,"question":"Fix the issue with the order limit"}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(p.count("/git/trees/"), 1);
+    assert_eq!(p.count("/issues"), 0);
 }
