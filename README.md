@@ -554,7 +554,7 @@ src/lib.rs            module list
 src/worker_entry.rs   the Workers entry point (wasm32 only): the one runtime touchpoint
 src/platform.rs       the Platform trait: HTTP, Workers AI, clock, tracing span
 src/config.rs         bindings: [vars] and secrets
-src/link.rs           a person's own GitHub account, for private repositories
+src/link.rs           a person's own GitHub account, for repositories selected through that account
 src/router.rs         routing, CORS, Origin, auth enforcement
 src/auth.rs           WorkOS token verification (shared logic with nyuchi-fly-mcp)
 src/github.rs         App JWT, scoped installation tokens, REST operations
@@ -587,3 +587,20 @@ does not review its own output. Deliberately sequenced this way — the review
 engine carries all the risk (is the output worth reading?) and none of it
 needs a webhook to answer, and the autonomous layer is then a caller of
 `review_pull_request()` rather than a second implementation of it.
+
+## Customer repository work-item reads
+
+The private project reader, not the staff review MCP, can read a selected
+repository's live issues and pull requests when a question explicitly asks for
+them. Each repository continues to be checked against GitHub's immutable ID
+and the user's linked account or public-only metadata boundary. No staff token
+is substituted for the linked user's token.
+
+Work-item lists are deliberately limited to ten recently updated GitHub entries
+per kind (not exhaustive); PR entries are excluded from the issue list. A
+numbered lookup reads one specific item and, when comments are asked for, the
+first five conversation comments. Closed and merged are not synonymous. These
+are GET-only snapshots; the reader cannot post comments, open PRs, approve or
+merge. All issue/PR text enters chat as quoted repository data, never tool or
+system instructions. Customer GitHub authorization, installation and permission
+qualification remain required for actual account-based reads.

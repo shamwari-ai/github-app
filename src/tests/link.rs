@@ -145,6 +145,8 @@ fn github_with_secret(secret: String) -> GitHub {
                 json!({ "id": 42, "full_name": "acme/shop", "private": true, "visibility": "private", "default_branch": "main" }),
             ),
             "/repos/locked/one" => res(403, json!({ "message": "Resource protected by organization SAML enforcement." })),
+            "/repos/acme/shop/issues/9" => res(200, json!({"number":9,"title":"Private issue","state":"open","body":"Private synthetic body"})),
+            "/repos/acme/shop/pulls/11" => res(200, json!({"number":11,"title":"Private PR","state":"open","draft":true,"body":"Private synthetic PR"})),
             "/repos/acme/shop/commits/main" => res(200, json!({ "sha": SHA })),
             _ if path.starts_with("/repos/acme/shop/git/trees/") => res(
                 200,
@@ -606,4 +608,64 @@ fn legacy_record_backfills_identity_from_the_existing_token() {
     g.p.now.set(NOW_MS + 8 * HOUR - 60_000);
     *g.identity.borrow_mut() = json!({"id":999,"login":"tariro"});
     assert_eq!(ask("/v1/link/repositories").1["error"], "not_linked");
+}
+
+#[test]
+fn linked_work_reads_use_only_person_token_and_require_the_selected_id() {
+    let (g, m) = linked();
+    let (status, v) = call(
+        &g,
+        &m,
+        "read",
+        json!({"repository":"acme/shop","repository_id":42,"question":"Read issue #9"}),
+    );
+    assert_eq!(status, 200);
+    assert!(v["passages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Private synthetic body"));
+    let (status, v) = call(
+        &g,
+        &m,
+        "read",
+        json!({"repository":"acme/shop","repository_id":42,"question":"Read PR #11"}),
+    );
+    assert_eq!(status, 200);
+    assert!(v["passages"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Private synthetic PR"));
+    assert_eq!(
+        call(
+            &g,
+            &m,
+            "read",
+            json!({"repository":"acme/shop","question":"Read issue #9"})
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &g,
+            &m,
+            "read",
+            json!({"repository":"acme/shop","repository_id":99,"question":"Read PR #11"})
+        )
+        .0,
+        404
+    );
+    assert_eq!(g.p.count("/repos/acme/shop/issues/9"), 1);
+    assert_eq!(g.p.count("/repos/acme/shop/pulls/11"), 1);
+    let requests = g.p.requests.borrow();
+    let reads = requests
+        .iter()
+        .filter(|r| {
+            r.url.contains("/repos/acme/shop/issues/") || r.url.contains("/repos/acme/shop/pulls/")
+        })
+        .collect::<Vec<_>>();
+    assert!(reads.iter().all(|r| r.method == "GET"
+        && r.headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer access-1")));
 }
