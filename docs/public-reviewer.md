@@ -33,14 +33,46 @@ an old association, or a cached token alone does not authorize a review.
 The public gateway call skips caching and request/response log collection.
 Configure public Worker trace/log settings separately from staff telemetry.
 
-**Do not enable public customer webhooks yet.** The existing worker uses
-`waitUntil`, with no durable delivery-id deduplication, retry or per-tenant
-quota. A replayed signed mention can repeat a model call and post.
-Before external rollout, add an installation/repository-scoped quota and a
-durable one-time delivery/comment ledger, preserving a fresh explicitly
-requested review as distinct from provider redelivery. Qualify the separate
-service and exact registration with synthetic fixtures first; then test one
-owner-approved repository and an excluded repository without altering any
-existing staff permissions. Verify actual GitHub permission responses,
-review receipt, revocation, no cross-tenant data, and the public service's
-no-payload-log settings before advertising it as live.
+**Do not enable public customer webhooks yet.** The customer service must
+declare its own SQLite Durable Object binding:
+
+```toml
+[[durable_objects.bindings]]
+name = "PUBLIC_REVIEW_LEDGER"
+class_name = "PublicReviewLedger"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PublicReviewLedger"]
+```
+
+This is for a new isolated public service, not the deployed staff Worker.
+The public webhook requires that binding and fails closed if unavailable.
+Admission is scoped to the configured App and immutable installation ID,
+deduplicates the signed repository and comment IDs (not the unsigned
+delivery header), and atomically limits each installation to 5 attempts
+per rolling hour and 25 per day, with each repository limited to 2 per
+hour and 10 per day. The signed original comment must be less than 24
+hours old and no more than five minutes in the future. Attempts count
+before the provider authorization/model call so untrusted traffic cannot
+bypass the spending gate. Old records are pruned only after both the
+signed freshness window and the quota window end. Only IDs and times
+are stored, never comment text, credentials, diffs or model outputs.
+
+The durable claim is committed before a review can start; redelivery,
+concurrency or Worker restart cannot start another review for the same
+comment. A failed or ambiguously completed post is not retried: a fresh
+maintainer comment with a different signed ID deliberately requests
+another review. This is at-most-once admission, not a guarantee of
+successful delivery: the existing `waitUntil` may lose a job on eviction.
+Do not describe that limitation as durable execution or guaranteed
+delivery. A provider-side receipt reconciliation and durable retry
+design would be a separate change.
+
+Before external rollout, qualify the separate service and exact registration
+with synthetic fixtures first; then test one owner-approved repository and an
+excluded repository without altering any existing staff permissions. Verify
+actual GitHub permission responses, review receipt, revocation, no
+cross-tenant data, and the public service's no-payload-log settings.
+Set a separate gateway/account-wide spending ceiling before public release;
+per-installation quotas alone cannot cap abuse across many installations.

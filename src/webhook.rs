@@ -11,6 +11,7 @@ use crate::config::{non_empty, Config, ReviewActor, ReviewDelivery};
 use crate::github::get_pull_request_head;
 use crate::platform::Platform;
 use crate::review::{review_pull_request, review_push, ReviewOptions};
+use crate::review_ledger::Claim;
 use crate::util::split_csv;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
@@ -320,6 +321,7 @@ pub fn verify_signature(secret: &str, raw_body: &str, header: Option<&str>) -> b
 pub struct ReviewJob {
     pub decision: Decision,
     pub target: ReviewDelivery,
+    pub public_claim: Option<Claim>,
 }
 
 pub struct WebhookOutcome {
@@ -456,6 +458,18 @@ pub fn handle_webhook(
     } else {
         None
     };
+    let public_claim = if cfg.public_review_only {
+        let Some(claim) = Claim::from_signed_comment(cfg, &payload, installation_id, repository_id)
+        else {
+            return out(
+                400,
+                json!({"error":"invalid public review comment identity"}),
+            );
+        };
+        Some(claim)
+    } else {
+        None
+    };
     let target = ReviewDelivery {
         repository: repo.clone(),
         repository_id,
@@ -465,7 +479,11 @@ pub fn handle_webhook(
     WebhookOutcome {
         status: 202,
         body: json!({ "ok": true, "queued": kind, "repo": repo, "pull_request": number }),
-        job: Some(ReviewJob { decision, target }),
+        job: Some(ReviewJob {
+            decision,
+            target,
+            public_claim,
+        }),
     }
 }
 

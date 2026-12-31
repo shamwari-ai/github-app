@@ -55,6 +55,8 @@ jobs:
         run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
       - name: Tests
         run: cargo test --locked
+      - name: Public review admission SQLite policy
+        run: python3 scripts/test-review-ledger-sql.py
       # Runs wrangler.toml's [build] command (scripts/build-worker.sh) and
       # bundles the Worker, uploading nothing and needing no credential.
       - name: Build the Worker as Cloudflare does (dry run)

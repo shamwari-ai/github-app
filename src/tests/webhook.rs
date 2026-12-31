@@ -384,7 +384,7 @@ fn comment_with(over: Value) -> Value {
         "repository": { "full_name": "nyuchi/web-services", "id": 101 },
         "installation": { "id": 902 },
         "issue": { "number": 42, "state": "open", "pull_request": { "url": "https://api.github.com/…/pulls/42" } },
-        "comment": { "body": "@shamwari please take a look", "author_association": "OWNER", "user": { "login": "bryan", "type": "User", "id": 123 } },
+        "comment": { "id": 789, "created_at": "2026-12-31T04:00:00Z", "body": "@shamwari please take a look", "author_association": "OWNER", "user": { "login": "bryan", "type": "User", "id": 123 } },
     });
     for (k, val) in over.as_object().unwrap() {
         v[k] = val.clone();
@@ -548,6 +548,7 @@ fn signed_job(cfg: &Config, event: &str, payload: &Value) -> crate::webhook::Web
 fn public_reviewer_requires_a_human_mention_and_immutable_signed_ids() {
     let cfg = Config {
         public_review_only: true,
+        github_app_id: Some("5579098".into()),
         ..hook_cfg()
     };
     assert!(signed_job(&cfg, "pull_request", &pr()).job.is_none());
@@ -557,6 +558,12 @@ fn public_reviewer_requires_a_human_mention_and_immutable_signed_ids() {
     assert_eq!(job.target.repository_id, 101);
     assert_eq!(job.target.installation_id, 902);
     assert_eq!(job.target.actor.unwrap().id, 123);
+    assert_eq!(job.public_claim.unwrap().comment_id, 789);
+    for missing in ["id", "created_at"] {
+        let mut invalid = v.clone();
+        invalid["comment"].as_object_mut().unwrap().remove(missing);
+        assert!(signed_job(&cfg, "issue_comment", &invalid).job.is_none());
+    }
     for missing in ["installation", "repository", "comment"] {
         let mut invalid = v.clone();
         invalid.as_object_mut().unwrap().remove(missing);
