@@ -31,7 +31,7 @@ getrandom = { version = "0.4.3", features = ["sys_rng"] }
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
-worker = "0.9.0"
+worker = "0.10.0"
 
 # Release builds are what ships: size matters (the Worker upload limit) and
 # panics are never recovered, so abort rather than carry unwinding tables.
